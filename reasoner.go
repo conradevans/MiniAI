@@ -21,8 +21,9 @@ const (
 )
 
 var (
-	errReasonerOutputLimitReached = errors.New("reasoner output limit reached")
-	errReasonerResponseIncomplete = errors.New("reasoner response incomplete")
+	errReasonerOutputLimitReached   = errors.New("reasoner output limit reached")
+	errReasonerResponseIncomplete   = errors.New("reasoner response incomplete")
+	errReasonerNoEvidenceReferences = errors.New("reasoner has no evidence reference IDs")
 )
 
 type reasonerReferenceFailure string

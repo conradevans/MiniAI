@@ -683,45 +683,127 @@ func TestPhase2CInvalidReasonerOutputDoesNotRetryOrLeak(t *testing.T) {
 	}
 }
 
-func TestPhase2CValidationFailureLogsSafeReasonWithoutRawModelContent(t *testing.T) {
-	h := newPhase2CTestHarness(t, 12)
-	const privateModelContent = "DO_NOT_LOG_RAW_MODEL_CONTENT"
-	h.responseBuilder = func(request chatAPIRequest) string {
-		return phase2CTestDraftForRequest(request, "The Dell is healthy.", []string{privateModelContent})
+func TestPhase2CReferenceValidationLogsSafeCategoryAndField(t *testing.T) {
+	type referenceLocation struct {
+		name    string
+		field   string
+		maximum int
+		apply   func(*ReasonerDraft, []string)
 	}
+	locations := []referenceLocation{
+		{
+			name: "conclusion", field: "conclusion_evidence", maximum: reasonerMaxReferences,
+			apply: func(draft *ReasonerDraft, references []string) {
+				draft.ConclusionEvidence = references
+			},
+		},
+		{
+			name: "facts", field: "facts[0].evidence_ids", maximum: 6,
+			apply: func(draft *ReasonerDraft, references []string) {
+				draft.Facts = []ReasonerFact{{Text: "PRIVATE_FACT_OUTPUT secret=fact-secret", EvidenceIDs: references}}
+			},
+		},
+		{
+			name: "uncertainty", field: "uncertainty[0].evidence_ids", maximum: 6,
+			apply: func(draft *ReasonerDraft, references []string) {
+				draft.Uncertainty = []ReasonerFact{{Text: "PRIVATE_UNCERTAINTY_OUTPUT secret=uncertainty-secret", EvidenceIDs: references}}
+			},
+		},
+	}
+	failures := []struct {
+		name       string
+		label      string
+		references func(string, int) []string
+	}{
+		{
+			name: "missing", label: "missing evidence reference",
+			references: func(string, int) []string { return []string{} },
+		},
+		{
+			name: "unknown", label: "unknown evidence reference",
+			references: func(string, int) []string {
+				return []string{"PRIVATE_UNKNOWN_REFERENCE secret=reference-secret"}
+			},
+		},
+		{
+			name: "duplicate", label: "duplicate evidence reference",
+			references: func(reference string, _ int) []string { return []string{reference, reference} },
+		},
+		{
+			name: "excessive", label: "excessive evidence references",
+			references: func(reference string, maximum int) []string {
+				references := make([]string, maximum+1)
+				for index := range references {
+					references[index] = reference
+				}
+				return references
+			},
+		},
+	}
+	for _, location := range locations {
+		for _, failure := range failures {
+			t.Run(location.name+"/"+failure.name, func(t *testing.T) {
+				h := newPhase2CTestHarness(t, 12)
+				validReference := ""
+				h.responseBuilder = func(request chatAPIRequest) string {
+					packet, _ := evidencePacketFromReasonerRequest(request)
+					references := reasonerPacketReferenceEnum(packet)
+					if len(references) == 0 {
+						return "{}"
+					}
+					validReference = references[0]
+					draft := ReasonerDraft{
+						Conclusion:         "PRIVATE_CONCLUSION_OUTPUT secret=conclusion-secret",
+						ConclusionEvidence: []string{validReference},
+						Facts:              []ReasonerFact{},
+						Uncertainty:        []ReasonerFact{},
+					}
+					location.apply(&draft, failure.references(validReference, location.maximum))
+					encoded, _ := json.Marshal(draft)
+					return string(encoded)
+				}
 
-	var logs bytes.Buffer
-	previousWriter := log.Writer()
-	previousFlags := log.Flags()
-	previousPrefix := log.Prefix()
-	log.SetOutput(&logs)
-	log.SetFlags(0)
-	log.SetPrefix("")
-	t.Cleanup(func() {
-		log.SetOutput(previousWriter)
-		log.SetFlags(previousFlags)
-		log.SetPrefix(previousPrefix)
-	})
+				var logs bytes.Buffer
+				previousWriter := log.Writer()
+				previousFlags := log.Flags()
+				previousPrefix := log.Prefix()
+				log.SetOutput(&logs)
+				log.SetFlags(0)
+				log.SetPrefix("")
+				t.Cleanup(func() {
+					log.SetOutput(previousWriter)
+					log.SetFlags(previousFlags)
+					log.SetPrefix(previousPrefix)
+				})
 
-	rr := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/chat/stream", nil)
-	if !h.app.handlePhase2CStream(rr, r, "Is the Dell healthy right now?", nil) {
-		t.Fatal("Phase 2C request was not handled")
-	}
-	logged := logs.String()
-	if !strings.Contains(logged, "Phase 2C reasoner validation rejected: unknown evidence reference in conclusion_evidence") {
-		t.Fatalf("safe validation reason was not logged: %q", logged)
-	}
-	if strings.Contains(logged, privateModelContent) {
-		t.Fatalf("validation log leaked raw model content: %q", logged)
-	}
-	if got := len(h.reasonerRequests()); got != 1 {
-		t.Fatalf("invalid output triggered %d reasoner requests", got)
-	}
-	if phase2CStreamAnswer(t, rr.Body.String()) != safeReasonerLimitation() ||
-		!strings.Contains(rr.Body.String(), `"answer_validation":"invalid"`) ||
-		!strings.Contains(rr.Body.String(), `"confidence":"Low"`) {
-		t.Fatalf("invalid output did not use the safe Low-confidence fallback: %s", rr.Body.String())
+				rr := httptest.NewRecorder()
+				r := httptest.NewRequest(http.MethodPost, "/api/v1/chat/stream", nil)
+				if !h.app.handlePhase2CStream(rr, r, "Is the Dell healthy right now?", nil) {
+					t.Fatal("Phase 2C request was not handled")
+				}
+				logged := logs.String()
+				want := failure.label + " in " + location.field
+				if !strings.Contains(logged, "Phase 2C reasoner validation rejected: "+want) {
+					t.Fatalf("safe validation reason was not logged: %q", logged)
+				}
+				for _, private := range []string{
+					validReference, "PRIVATE_UNKNOWN_REFERENCE", "PRIVATE_CONCLUSION_OUTPUT",
+					"PRIVATE_FACT_OUTPUT", "PRIVATE_UNCERTAINTY_OUTPUT", "secret", "reference-secret",
+				} {
+					if private != "" && strings.Contains(logged, private) {
+						t.Fatalf("validation log leaked %q: %q", private, logged)
+					}
+				}
+				if got := len(h.reasonerRequests()); got != 1 {
+					t.Fatalf("invalid output triggered %d reasoner requests", got)
+				}
+				if phase2CStreamAnswer(t, rr.Body.String()) != safeReasonerLimitation() ||
+					!strings.Contains(rr.Body.String(), `"answer_validation":"invalid"`) ||
+					!strings.Contains(rr.Body.String(), `"confidence":"Low"`) {
+					t.Fatalf("invalid output did not use the safe Low-confidence fallback: %s", rr.Body.String())
+				}
+			})
+		}
 	}
 }
 

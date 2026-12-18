@@ -137,6 +137,25 @@ func TestApplicationRestartAssessmentUsesApplicationStatusEvidence(t *testing.T)
 	}
 }
 
+func TestApplicationPerformanceAssessmentTakesPrecedenceOverRestartWording(t *testing.T) {
+	route := buildShadowInvestigationRoute(
+		"Is MyScheduler slow right now, and should it be restarted?",
+		testShadowRouterContext(),
+	)
+	if route.ID != RouteApplicationPerformance || route.Resolution != RouteResolutionSupported ||
+		route.Frame.Goal != GoalCurrentAssessment || route.Frame.Ambiguity.Ambiguous ||
+		len(route.Frame.Subjects) != 1 || route.Frame.Subjects[0].ID != "myscheduler" {
+
+		t.Fatalf("application performance/restart route=%+v", route)
+	}
+	assertRequirementTypes(t, route, []EvidenceType{
+		EvidenceTypeApplicationHistory,
+		EvidenceTypeCurrentApplication,
+		EvidenceTypeHostHistory,
+		EvidenceTypeServiceHistory,
+	})
+}
+
 func TestDellRestartAssessmentRetainsRecoveryEvidence(t *testing.T) {
 	question := "Investigate the current health of the Dell. Does the available evidence indicate that it needs a reboot?"
 	route := buildShadowInvestigationRoute(question, testShadowRouterContext())

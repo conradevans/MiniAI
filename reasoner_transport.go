@@ -51,6 +51,9 @@ func reasonerAnswerInstructions(packet EvidencePacket) string {
 
 func reasonerEvidenceReferenceInstruction(packet EvidencePacket) string {
 	references := reasonerPacketReferenceEnum(packet)
+	if len(references) == 0 {
+		return "No evidence reference IDs are available; do not invent an evidence reference. A valid reasoner draft cannot be produced from this packet."
+	}
 	return "Allowed evidence reference IDs: " + strings.Join(references, ", ") + ". " +
 		"Copy reference IDs exactly into conclusion_evidence and evidence_ids, use each ID at most once per array, and include at least one allowed ID in every reference array. " +
 		"Use these IDs only in structured reference arrays and never write them in user-facing conclusion, fact, uncertainty, or action-reason text. " +
@@ -199,6 +202,9 @@ func reasonerUserFacingLimitationHints(packet EvidencePacket) []string {
 }
 
 func (a *app) callOnePassReasonerWithKeepalive(ctx context.Context, model, question string, packet EvidencePacket, packetJSON []byte, keepalive func()) (chatAPIResponse, error) {
+	if len(reasonerPacketReferenceEnum(packet)) == 0 {
+		return chatAPIResponse{}, errReasonerNoEvidenceReferences
+	}
 	reqBody := a.buildReasonerRequest(model, question, packet, packetJSON)
 	body, err := json.Marshal(reqBody)
 	if err != nil {

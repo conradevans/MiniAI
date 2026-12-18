@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -78,69 +79,153 @@ func TestReasonerDraftValidationRejectsInvalidOutput(t *testing.T) {
 
 func TestReasonerReferenceDiagnosticsClassifyFailureAndFieldSafely(t *testing.T) {
 	packet := testReasonerPacket()
-	tests := []struct {
-		name       string
-		mutate     func(*ReasonerDraft)
-		want       string
-		privateRef string
-	}{
+	type referenceLocation struct {
+		name    string
+		field   string
+		maximum int
+		apply   func(*ReasonerDraft, []string)
+	}
+	locations := []referenceLocation{
 		{
-			name: "missing conclusion reference",
-			mutate: func(draft *ReasonerDraft) {
-				draft.ConclusionEvidence = []string{}
+			name: "conclusion", field: "conclusion_evidence", maximum: reasonerMaxReferences,
+			apply: func(draft *ReasonerDraft, references []string) {
+				draft.ConclusionEvidence = references
 			},
-			want: "missing evidence reference in conclusion_evidence",
 		},
 		{
-			name: "unknown fact reference",
-			mutate: func(draft *ReasonerDraft) {
-				draft.Facts = []ReasonerFact{{Text: "Observed.", EvidenceIDs: []string{"PRIVATE_UNKNOWN_REFERENCE"}}}
+			name: "facts", field: "facts[0].evidence_ids", maximum: 6,
+			apply: func(draft *ReasonerDraft, references []string) {
+				draft.Facts = []ReasonerFact{{Text: "PRIVATE_FACT_OUTPUT secret=fact-secret", EvidenceIDs: references}}
 			},
-			want:       "unknown evidence reference in facts[0].evidence_ids",
-			privateRef: "PRIVATE_UNKNOWN_REFERENCE",
 		},
 		{
-			name: "duplicate uncertainty reference",
-			mutate: func(draft *ReasonerDraft) {
-				draft.Uncertainty = []ReasonerFact{{Text: "Bounded.", EvidenceIDs: []string{"evidence-1", "evidence-1"}}}
+			name: "uncertainty", field: "uncertainty[0].evidence_ids", maximum: 6,
+			apply: func(draft *ReasonerDraft, references []string) {
+				draft.Uncertainty = []ReasonerFact{{Text: "PRIVATE_UNCERTAINTY_OUTPUT secret=uncertainty-secret", EvidenceIDs: references}}
 			},
-			want: "duplicate evidence reference in uncertainty[0].evidence_ids",
-		},
-		{
-			name: "excessive fact references",
-			mutate: func(draft *ReasonerDraft) {
-				draft.Facts = []ReasonerFact{{Text: "Observed.", EvidenceIDs: []string{
-					"evidence-1", "evidence-1", "evidence-1", "evidence-1",
-					"evidence-1", "evidence-1", "evidence-1",
-				}}}
-			},
-			want: "excessive evidence references in facts[0].evidence_ids",
 		},
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
+	failures := []struct {
+		name       string
+		label      string
+		references func(int) []string
+	}{
+		{
+			name: "missing", label: "missing evidence reference",
+			references: func(int) []string { return []string{} },
+		},
+		{
+			name: "unknown", label: "unknown evidence reference",
+			references: func(int) []string { return []string{"PRIVATE_UNKNOWN_REFERENCE secret=reference-secret"} },
+		},
+		{
+			name: "duplicate", label: "duplicate evidence reference",
+			references: func(int) []string { return []string{"evidence-1", "evidence-1"} },
+		},
+		{
+			name: "excessive", label: "excessive evidence references",
+			references: func(maximum int) []string {
+				references := make([]string, maximum+1)
+				for index := range references {
+					references[index] = "evidence-1"
+				}
+				return references
+			},
+		},
+	}
+	for _, location := range locations {
+		for _, failure := range failures {
+			t.Run(location.name+"/"+failure.name, func(t *testing.T) {
+				draft := ReasonerDraft{
+					Conclusion:         "PRIVATE_CONCLUSION_OUTPUT secret=conclusion-secret",
+					ConclusionEvidence: []string{"evidence-1"},
+					Facts:              []ReasonerFact{},
+					Uncertainty:        []ReasonerFact{},
+				}
+				location.apply(&draft, failure.references(location.maximum))
+				raw, err := json.Marshal(draft)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = parseReasonerDraft(string(raw), packet)
+				if err == nil {
+					t.Fatal("invalid references were accepted")
+				}
+				want := failure.label + " in " + location.field
+				diagnostic := safeReasonerValidationError(err)
+				if diagnostic != want {
+					t.Fatalf("safe diagnostic=%q want %q (raw error=%v)", diagnostic, want, err)
+				}
+				for _, private := range []string{
+					"evidence-1", "PRIVATE_UNKNOWN_REFERENCE", "PRIVATE_CONCLUSION_OUTPUT",
+					"PRIVATE_FACT_OUTPUT", "PRIVATE_UNCERTAINTY_OUTPUT", "secret", "reference-secret",
+				} {
+					if strings.Contains(diagnostic, private) {
+						t.Fatalf("safe diagnostic leaked %q: %q", private, diagnostic)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestReasonerEmptyReferenceAllowlistFailsClosed(t *testing.T) {
+	packet := testReasonerPacket()
+	packet.Evidence = nil
+	packet.Derivations = nil
+	packet.Missing = nil
+	packet.Conflicts = nil
+
+	if references := reasonerPacketReferenceEnum(packet); len(references) != 0 {
+		t.Fatalf("empty packet exposed references: %v", references)
+	}
+	schema := reasonerDraftSchema(packet)
+	properties := schema["properties"].(map[string]any)
+	fact := properties["facts"].(map[string]any)["items"].(map[string]any)
+	uncertainty := properties["uncertainty"].(map[string]any)["items"].(map[string]any)
+	for field, arraySchema := range map[string]any{
+		"conclusion_evidence":        properties["conclusion_evidence"],
+		"facts[].evidence_ids":       fact["properties"].(map[string]any)["evidence_ids"],
+		"uncertainty[].evidence_ids": uncertainty["properties"].(map[string]any)["evidence_ids"],
+	} {
+		if references := reasonerSchemaReferenceEnum(t, arraySchema); len(references) != 0 {
+			t.Fatalf("%s schema invented references: %v", field, references)
+		}
+	}
+
+	instruction := reasonerEvidenceReferenceInstruction(packet)
+	if !strings.Contains(instruction, "No evidence reference IDs are available") ||
+		!strings.Contains(instruction, "do not invent") || strings.Contains(instruction, "Allowed evidence reference IDs: .") {
+
+		t.Fatalf("empty reference instruction is unsafe: %q", instruction)
+	}
+
+	for name, references := range map[string][]string{
+		"invented": {"invented-reference"},
+		"missing":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
 			draft := ReasonerDraft{
-				Conclusion:         "Bounded result.",
-				ConclusionEvidence: []string{"evidence-1"},
-				Facts:              []ReasonerFact{},
-				Uncertainty:        []ReasonerFact{},
+				Conclusion: "Bounded.", ConclusionEvidence: references,
+				Facts: []ReasonerFact{}, Uncertainty: []ReasonerFact{},
 			}
-			test.mutate(&draft)
-			raw, err := json.Marshal(draft)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = parseReasonerDraft(string(raw), packet)
-			if err == nil {
-				t.Fatal("invalid references were accepted")
-			}
-			if got := safeReasonerValidationError(err); got != test.want {
-				t.Fatalf("safe diagnostic=%q want %q (raw error=%v)", got, test.want, err)
-			}
-			if test.privateRef != "" && strings.Contains(safeReasonerValidationError(err), test.privateRef) {
-				t.Fatalf("safe diagnostic leaked model content: %q", safeReasonerValidationError(err))
+			raw, _ := json.Marshal(draft)
+			if _, err := parseReasonerDraft(string(raw), packet); err == nil {
+				t.Fatal("reference-less packet accepted a reasoner draft")
 			}
 		})
+	}
+
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls++ }))
+	defer server.Close()
+	a := &app{ollamaURL: server.URL, client: server.Client()}
+	packetJSON, _ := json.Marshal(packet)
+	if _, err := a.callOnePassReasonerWithKeepalive(t.Context(), fallbackModel, "Question", packet, packetJSON, nil); !errors.Is(err, errReasonerNoEvidenceReferences) {
+		t.Fatalf("empty reference transport error=%v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("empty reference packet reached Ollama %d times", calls)
 	}
 }
 
@@ -733,7 +818,8 @@ func TestReasonerReferenceSchemaMatchesParserContract(t *testing.T) {
 			t.Fatalf("non-reference ID %q was offered as support: %s", nonReferenceID, want)
 		}
 	}
-	if canonicalJSON(reasonerDraftSchema(packet)) != canonicalJSON(reasonerDraftSchema(packet)) {
+	firstSchema := canonicalJSON(reasonerDraftSchema(packet))
+	if secondSchema := canonicalJSON(reasonerDraftSchema(packet)); secondSchema != firstSchema {
 		t.Fatal("same packet produced different schemas")
 	}
 }

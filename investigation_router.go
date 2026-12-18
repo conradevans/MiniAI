@@ -538,6 +538,9 @@ func selectSemanticRoute(frame QuestionFrame) InvestigationRouteID {
 		return RouteExactCurrentFact
 	case frame.Goal == GoalCausalAssessment && hasDomain(frame, DomainDeployment):
 		return RouteDeploymentCorrelation
+	case hasDomain(frame, DomainApplication) && hasDomain(frame, DomainPerformance) &&
+		(frame.Goal == GoalCurrentAssessment || frame.Goal == GoalTrend || frame.Goal == GoalIncidentExplanation):
+		return RouteApplicationPerformance
 	case hasApplicationSubject(frame.Subjects) && hasDomain(frame, DomainRecovery) &&
 		frame.Goal == GoalCurrentAssessment:
 		return RouteApplicationCurrent
@@ -553,9 +556,6 @@ func selectSemanticRoute(frame QuestionFrame) InvestigationRouteID {
 	case hasDomain(frame, DomainDatabase) &&
 		(frame.Goal == GoalCurrentAssessment || frame.Goal == GoalTrend || frame.Goal == GoalIncidentExplanation):
 		return RouteDatabaseInvestigation
-	case hasDomain(frame, DomainApplication) && hasDomain(frame, DomainPerformance) &&
-		(frame.Goal == GoalCurrentAssessment || frame.Goal == GoalTrend || frame.Goal == GoalIncidentExplanation):
-		return RouteApplicationPerformance
 	case isApplicationRuntimeTrend(frame):
 		return RouteApplicationPerformance
 	case hasDomain(frame, DomainApplication) && frame.Goal == GoalIncidentExplanation:
