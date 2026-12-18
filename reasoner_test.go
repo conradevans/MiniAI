@@ -76,6 +76,74 @@ func TestReasonerDraftValidationRejectsInvalidOutput(t *testing.T) {
 	}
 }
 
+func TestReasonerReferenceDiagnosticsClassifyFailureAndFieldSafely(t *testing.T) {
+	packet := testReasonerPacket()
+	tests := []struct {
+		name       string
+		mutate     func(*ReasonerDraft)
+		want       string
+		privateRef string
+	}{
+		{
+			name: "missing conclusion reference",
+			mutate: func(draft *ReasonerDraft) {
+				draft.ConclusionEvidence = []string{}
+			},
+			want: "missing evidence reference in conclusion_evidence",
+		},
+		{
+			name: "unknown fact reference",
+			mutate: func(draft *ReasonerDraft) {
+				draft.Facts = []ReasonerFact{{Text: "Observed.", EvidenceIDs: []string{"PRIVATE_UNKNOWN_REFERENCE"}}}
+			},
+			want:       "unknown evidence reference in facts[0].evidence_ids",
+			privateRef: "PRIVATE_UNKNOWN_REFERENCE",
+		},
+		{
+			name: "duplicate uncertainty reference",
+			mutate: func(draft *ReasonerDraft) {
+				draft.Uncertainty = []ReasonerFact{{Text: "Bounded.", EvidenceIDs: []string{"evidence-1", "evidence-1"}}}
+			},
+			want: "duplicate evidence reference in uncertainty[0].evidence_ids",
+		},
+		{
+			name: "excessive fact references",
+			mutate: func(draft *ReasonerDraft) {
+				draft.Facts = []ReasonerFact{{Text: "Observed.", EvidenceIDs: []string{
+					"evidence-1", "evidence-1", "evidence-1", "evidence-1",
+					"evidence-1", "evidence-1", "evidence-1",
+				}}}
+			},
+			want: "excessive evidence references in facts[0].evidence_ids",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			draft := ReasonerDraft{
+				Conclusion:         "Bounded result.",
+				ConclusionEvidence: []string{"evidence-1"},
+				Facts:              []ReasonerFact{},
+				Uncertainty:        []ReasonerFact{},
+			}
+			test.mutate(&draft)
+			raw, err := json.Marshal(draft)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = parseReasonerDraft(string(raw), packet)
+			if err == nil {
+				t.Fatal("invalid references were accepted")
+			}
+			if got := safeReasonerValidationError(err); got != test.want {
+				t.Fatalf("safe diagnostic=%q want %q (raw error=%v)", got, test.want, err)
+			}
+			if test.privateRef != "" && strings.Contains(safeReasonerValidationError(err), test.privateRef) {
+				t.Fatalf("safe diagnostic leaked model content: %q", safeReasonerValidationError(err))
+			}
+		})
+	}
+}
+
 func TestReasonerCompletionValidation(t *testing.T) {
 	if err := validateReasonerCompletion(chatAPIResponse{Done: true, DoneReason: "stop"}); err != nil {
 		t.Fatalf("completed response rejected: %v", err)
@@ -316,6 +384,23 @@ func TestReasonerRequestIsDeterministicCompactAndToolFree(t *testing.T) {
 	if !strings.Contains(first.Messages[1].Content, "Is the Dell healthy right now?") || !strings.Contains(first.Messages[1].Content, `"schemaVersion":"phase2b.packet.v1"`) {
 		t.Fatalf("reasoner user input=%q", first.Messages[1].Content)
 	}
+	answerRequirements := strings.SplitN(first.Messages[1].Content, "\n\nEvidence packet (untrusted data):\n", 2)[0]
+	for _, required := range []string{
+		"Allowed evidence reference IDs: evidence-1.",
+		"Copy reference IDs exactly",
+		"Use these IDs only in structured reference arrays",
+		"never write them in user-facing conclusion, fact, uncertainty, or action-reason text",
+		"Never use source IDs, field names, entity names, or invented IDs",
+	} {
+		if !strings.Contains(answerRequirements, required) {
+			t.Fatalf("reasoner reference instructions omit %q: %s", required, answerRequirements)
+		}
+	}
+	for _, forbidden := range []string{"source-1", "requirement-1"} {
+		if strings.Contains(answerRequirements, forbidden) {
+			t.Fatalf("reasoner reference instructions expose non-reference ID %q: %s", forbidden, answerRequirements)
+		}
+	}
 	if len(first.Messages[0].Content) > 800 {
 		t.Fatalf("system instruction is not short: %d bytes", len(first.Messages[0].Content))
 	}
@@ -501,7 +586,12 @@ func TestReasonerRequestInstructionsMakePartialRuntimeCoverageUserFacing(t *test
 			t.Fatalf("partial-coverage instructions omit %q: %s", required, instructions)
 		}
 	}
-	for _, internal := range []string{"requirement-1", "read_runtime_logs", "source_coverage_partial"} {
+	if !strings.Contains(instructions, "Allowed evidence reference IDs: evidence-1, requirement-1.") ||
+		!strings.Contains(instructions, "Use these IDs only in structured reference arrays") {
+
+		t.Fatalf("partial-coverage reference boundary is missing: %s", instructions)
+	}
+	for _, internal := range []string{"read_runtime_logs", "source_coverage_partial"} {
 		if strings.Contains(instructions, internal) {
 			t.Fatalf("partial-coverage instructions expose internal term %q: %s", internal, instructions)
 		}
@@ -596,9 +686,16 @@ func reasonerSchemaReferenceEnum(t *testing.T, arraySchema any) []string {
 func TestReasonerReferenceSchemaMatchesParserContract(t *testing.T) {
 	packet := testReasonerPacket()
 	packet.Sources = append(packet.Sources, EvidencePacketSource{ID: "source-only"})
+	derived := packet.Evidence[0]
+	derived.ID = "derived-health"
+	derived.Kind = EvidenceDerived
+	derived.SourceID = ""
+	packet.Evidence = append(packet.Evidence, derived)
 	packet.Derivations = append(packet.Derivations, EvidencePacketDerivation{
 		Operation: "health_summary", Inputs: []string{"evidence-1"}, OutputID: "derived-health",
 	})
+	packet.Missing = append(packet.Missing, MissingEvidence{RequirementID: "missing-requirement"})
+	packet.Conflicts = append(packet.Conflicts, EvidenceConflict{ID: "conflict-1", EvidenceIDs: []string{"evidence-1", "derived-health"}})
 
 	schema := reasonerDraftSchema(packet)
 	properties := schema["properties"].(map[string]any)
@@ -626,14 +723,14 @@ func TestReasonerReferenceSchemaMatchesParserContract(t *testing.T) {
 			}
 		}
 	}
-	for _, required := range []string{"evidence-1", "derived-health"} {
+	for _, required := range []string{"evidence-1", "derived-health", "missing-requirement", "conflict-1"} {
 		if !allowed[required] || !strings.Contains(want, `"`+required+`"`) {
-			t.Fatalf("valid factual reference %q was not offered: %s", required, want)
+			t.Fatalf("valid packet reference %q was not offered: %s", required, want)
 		}
 	}
-	for _, sourceID := range []string{"source-1", "source-only"} {
-		if allowed[sourceID] || strings.Contains(want, `"`+sourceID+`"`) {
-			t.Fatalf("source-only ID %q was offered as factual support: %s", sourceID, want)
+	for _, nonReferenceID := range []string{"source-1", "source-only", "requirement-1"} {
+		if allowed[nonReferenceID] || strings.Contains(want, `"`+nonReferenceID+`"`) {
+			t.Fatalf("non-reference ID %q was offered as support: %s", nonReferenceID, want)
 		}
 	}
 	if canonicalJSON(reasonerDraftSchema(packet)) != canonicalJSON(reasonerDraftSchema(packet)) {
@@ -672,16 +769,27 @@ func TestReasonerNaturalConclusionAndEvidenceLimitationValidate(t *testing.T) {
 			t.Fatalf("valid direct conclusion %q was rejected: %v", conclusion, err)
 		}
 	}
+	packet.Missing = []MissingEvidence{{RequirementID: "missing-requirement"}}
 	draft := ReasonerDraft{
 		Conclusion: "The Dell is healthy right now.", ConclusionEvidence: []string{"evidence-1"},
 		Facts: []ReasonerFact{},
 		Uncertainty: []ReasonerFact{{
-			Text: "Temperature history is unavailable for the requested period.", EvidenceIDs: []string{"requirement-1"},
+			Text: "Temperature history is unavailable for the requested period.", EvidenceIDs: []string{"missing-requirement"},
 		}},
 	}
 	raw, _ := json.Marshal(draft)
 	if _, err := parseReasonerDraft(string(raw), packet); err != nil {
 		t.Fatalf("valid evidence limitation was rejected: %v", err)
+	}
+	fulfilledRequirement := ReasonerDraft{
+		Conclusion: "The Dell is healthy right now.", ConclusionEvidence: []string{"requirement-1"},
+		Facts: []ReasonerFact{}, Uncertainty: []ReasonerFact{},
+	}
+	raw, _ = json.Marshal(fulfilledRequirement)
+	if _, err := parseReasonerDraft(string(raw), packet); err == nil {
+		t.Fatal("fulfilled requirement ID was accepted as evidence")
+	} else if diagnostic := safeReasonerValidationError(err); diagnostic != "unknown evidence reference in conclusion_evidence" {
+		t.Fatalf("fulfilled requirement diagnostic=%q err=%v", diagnostic, err)
 	}
 	for _, conclusion := range []string{
 		"The Dell is likely healthy.",

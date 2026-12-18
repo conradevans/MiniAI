@@ -709,7 +709,7 @@ func TestPhase2CValidationFailureLogsSafeReasonWithoutRawModelContent(t *testing
 		t.Fatal("Phase 2C request was not handled")
 	}
 	logged := logs.String()
-	if !strings.Contains(logged, "Phase 2C reasoner validation rejected: invalid evidence reference") {
+	if !strings.Contains(logged, "Phase 2C reasoner validation rejected: unknown evidence reference in conclusion_evidence") {
 		t.Fatalf("safe validation reason was not logged: %q", logged)
 	}
 	if strings.Contains(logged, privateModelContent) {

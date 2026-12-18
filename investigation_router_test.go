@@ -97,6 +97,64 @@ func TestRestartExplanationRequirements(t *testing.T) {
 	}
 }
 
+func TestApplicationRestartAssessmentUsesApplicationStatusEvidence(t *testing.T) {
+	context := testShadowRouterContext()
+	context.Entities = append(context.Entities, RouterEntity{
+		Subject: EvidenceSubject{
+			Kind: SubjectApplication,
+			ID:   "miniai-restart-canary",
+			Name: "miniai-restart-canary",
+		},
+		Aliases: []string{"miniai-restart-canary"},
+	})
+	question := "Investigate the current health of the application miniai-restart-canary. Does the available evidence indicate that it needs a restart?"
+	route := buildShadowInvestigationRoute(question, context)
+	if route.ID != RouteApplicationCurrent || route.Resolution != RouteResolutionSupported ||
+		route.Frame.Goal != GoalCurrentAssessment || route.Frame.Ambiguity.Ambiguous ||
+		len(route.Frame.Subjects) != 1 ||
+		route.Frame.Subjects[0] != (EvidenceSubject{
+			Kind: SubjectApplication,
+			ID:   "miniai-restart-canary",
+			Name: "miniai-restart-canary",
+		}) {
+
+		t.Fatalf("application restart assessment route=%+v", route)
+	}
+	assertRequirementTypes(t, route, []EvidenceType{EvidenceTypeCurrentApplication})
+	if route.Requirements[0].Subject != route.Frame.Subjects[0] {
+		t.Fatalf("application identity was not preserved: route=%+v", route)
+	}
+
+	ambiguous := buildShadowInvestigationRoute(
+		"Investigate the current health of MyScheduler and Golf Mullet. Does either application need a restart?",
+		context,
+	)
+	if ambiguous.ID != RouteUnresolved || ambiguous.Resolution != RouteResolutionAmbiguous ||
+		!ambiguous.Frame.Ambiguity.Ambiguous || ambiguous.Frame.Ambiguity.Reason != "multiple_subjects" ||
+		len(ambiguous.Frame.Ambiguity.Candidates) != 2 || len(ambiguous.Requirements) != 0 {
+
+		t.Fatalf("application restart ambiguity was not preserved: %+v", ambiguous)
+	}
+}
+
+func TestDellRestartAssessmentRetainsRecoveryEvidence(t *testing.T) {
+	question := "Investigate the current health of the Dell. Does the available evidence indicate that it needs a reboot?"
+	route := buildShadowInvestigationRoute(question, testShadowRouterContext())
+	if route.ID != RouteRestartInvestigation || route.Resolution != RouteResolutionSupported ||
+		len(route.Frame.Subjects) != 1 || route.Frame.Subjects[0].Kind != SubjectHost ||
+		route.Frame.Subjects[0].ID != "dell" {
+
+		t.Fatalf("Dell restart assessment route=%+v", route)
+	}
+	assertRequirementTypes(t, route, []EvidenceType{
+		EvidenceTypeActivityTimeline,
+		EvidenceTypeHostHistory,
+		EvidenceTypeInfrastructureEvents,
+		EvidenceTypeRecoveryTimeline,
+		EvidenceTypeThermalHistory,
+	})
+}
+
 func TestDeploymentCorrelationRequirements(t *testing.T) {
 	route := buildShadowInvestigationRoute(
 		"Did the latest deployment cause Golf Mullet to slow down in the last 24 hours?",

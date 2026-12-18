@@ -356,6 +356,8 @@ func classifyInvestigationGoal(question string) InvestigationGoal {
 		return GoalCausalAssessment
 	case containsAnyConcept(question, "compare", "versus", "difference between"):
 		return GoalComparison
+	case isExplicitCurrentHealthAssessment(question):
+		return GoalCurrentAssessment
 	case containsAnyConcept(question, "why", "what happened", "diagnose", "investigate") ||
 		(containsConcept(question, "explain") && containsAnyConcept(question,
 			"outage", "failure", "failed", "failing", "error", "crash", "restart", "reboot",
@@ -372,6 +374,17 @@ func classifyInvestigationGoal(question string) InvestigationGoal {
 	default:
 		return GoalUnresolved
 	}
+}
+
+func isExplicitCurrentHealthAssessment(question string) bool {
+	if !containsAnyConcept(question, "current", "currently", "now", "right now") ||
+		!containsAnyConcept(question, "healthy", "health", "normal", "condition", "okay", "ok") {
+
+		return false
+	}
+	return !containsAnyConcept(question,
+		"why", "what happened", "diagnose", "cause", "caused", "responsible",
+		"outage", "failure", "failed", "failing", "error", "crash", "broken", "problem")
 }
 
 func isCurrentPerformanceAssessment(question string) bool {
@@ -525,6 +538,12 @@ func selectSemanticRoute(frame QuestionFrame) InvestigationRouteID {
 		return RouteExactCurrentFact
 	case frame.Goal == GoalCausalAssessment && hasDomain(frame, DomainDeployment):
 		return RouteDeploymentCorrelation
+	case hasApplicationSubject(frame.Subjects) && hasDomain(frame, DomainRecovery) &&
+		frame.Goal == GoalCurrentAssessment:
+		return RouteApplicationCurrent
+	case hasApplicationSubject(frame.Subjects) && hasDomain(frame, DomainRecovery) &&
+		(frame.Goal == GoalIncidentExplanation || frame.Goal == GoalTrend):
+		return RouteApplicationPerformance
 	case hasDomain(frame, DomainRecovery) &&
 		(frame.Goal == GoalIncidentExplanation || frame.Goal == GoalTrend || frame.Goal == GoalCurrentAssessment):
 		return RouteRestartInvestigation

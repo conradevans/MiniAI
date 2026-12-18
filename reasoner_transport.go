@@ -36,6 +36,7 @@ func (a *app) buildReasonerRequest(model, question string, packet EvidencePacket
 func reasonerAnswerInstructions(packet EvidencePacket) string {
 	instructions := []string{
 		"Lead with the direct conclusion. Synthesize overlapping evidence and state each conclusion once. Use facts for only the strongest distinct supporting points; do not restate the conclusion or another fact. Keep the answer concise and use evidence only to support the conclusion. Translate structured evidence fields into natural user-facing language. Never copy raw JSON keys, snake_case schema field names, or evidence packet property names into prose; for example, express latest_status as ordinary language rather than quoting the key. Do not treat underscores in genuine entity identifiers as schema leakage.",
+		reasonerEvidenceReferenceInstruction(packet),
 		reasonerTemporalAnswerInstruction(packet.Temporal),
 		reasonerCoverageAnswerInstruction(packet),
 		reasonerActionSuggestionInstruction(packet),
@@ -46,6 +47,14 @@ func reasonerAnswerInstructions(packet EvidencePacket) string {
 		instructions = append(instructions, "Confidence is software-owned. Do not state, repeat, alter, or explain it; software appends it exactly once.")
 	}
 	return strings.Join(instructions, "\n")
+}
+
+func reasonerEvidenceReferenceInstruction(packet EvidencePacket) string {
+	references := reasonerPacketReferenceEnum(packet)
+	return "Allowed evidence reference IDs: " + strings.Join(references, ", ") + ". " +
+		"Copy reference IDs exactly into conclusion_evidence and evidence_ids, use each ID at most once per array, and include at least one allowed ID in every reference array. " +
+		"Use these IDs only in structured reference arrays and never write them in user-facing conclusion, fact, uncertainty, or action-reason text. " +
+		"Never use source IDs, field names, entity names, or invented IDs as evidence references."
 }
 
 func reasonerTemporalAnswerInstruction(scope TemporalScope) string {
