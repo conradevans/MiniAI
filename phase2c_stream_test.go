@@ -1055,6 +1055,101 @@ func TestPhase2CBlockedPolicyNeverAcquiresLease(t *testing.T) {
 	}
 }
 
+func TestPhase2CEmptyReferencePacketStopsBeforeInference(t *testing.T) {
+	h := newPhase2CTestHarness(t, 12)
+	h.app.phase2Reducer = func(route InvestigationRoute, question string, requirements []EvidenceRequirement, _ EvidencePlan, _ []EvidenceResult, _ capabilityRegistry) (InvestigationEvidence, error) {
+		return InvestigationEvidence{
+			SchemaVersion:      investigationEvidenceSchemaVersion,
+			InvestigationID:    "empty-reference-test",
+			NormalizedQuestion: question,
+			Route:              route,
+			Requirements:       append([]EvidenceRequirement(nil), requirements...),
+			Sources:            []SourceRef{},
+			Items:              []EvidenceItem{},
+			Derivations:        []Derivation{},
+			Missing:            []MissingEvidence{},
+			Conflicts:          []EvidenceConflict{},
+		}, nil
+	}
+	ollamaStatusChecks := 0
+	h.app.ollamaStatusReader = func(context.Context) ollamaStatus {
+		ollamaStatusChecks++
+		return ollamaStatus{Reachable: true}
+	}
+
+	stream := h.runChat(t, "empty-reference-session", "", "Is the Dell healthy right now?")
+	if len(h.requests()) != 0 || len(h.generations()) != 0 || ollamaStatusChecks != 0 || len(h.runner.commands()) != 0 {
+		t.Fatalf("empty references reached inference: chat=%d generate=%d status=%d lease=%v stream=%s",
+			len(h.requests()), len(h.generations()), ollamaStatusChecks, h.runner.commands(), stream)
+	}
+	if answer := phase2CStreamAnswer(t, stream); answer != safeReasonerLimitation() {
+		t.Fatalf("empty-reference answer=%q stream=%s", answer, stream)
+	}
+
+	const limitation = "evidence_references_unavailable"
+	metadata := []map[string]any{}
+	var done map[string]any
+	for _, block := range strings.Split(stream, "\n\n") {
+		lines := strings.SplitN(block, "\n", 2)
+		if len(lines) != 2 || !strings.HasPrefix(lines[1], "data: ") {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(lines[1], "data: ")), &payload); err != nil {
+			t.Fatal(err)
+		}
+		switch lines[0] {
+		case "event: meta":
+			metadata = append(metadata, payload)
+		case "event: done":
+			done = payload
+		}
+	}
+	if len(metadata) != 2 || done == nil {
+		t.Fatalf("empty-reference metadata=%v done=%v stream=%s", metadata, done, stream)
+	}
+	for index, event := range metadata {
+		if invoked, ok := event["model_invoked"].(bool); !ok || invoked ||
+			event["reasoner_calls"] != float64(0) || event["limitation"] != limitation {
+
+			t.Fatalf("meta event %d is inaccurate: %v", index, event)
+		}
+	}
+	if invoked, ok := done["model_invoked"].(bool); !ok || invoked ||
+		done["reasoner_calls"] != float64(0) || done["confidence"] != string(ConfidenceLow) ||
+		done["answer_validation"] != limitation {
+
+		t.Fatalf("done metadata is inaccurate: %v", done)
+	}
+	for _, forbidden := range []string{`"model_invoked":true`, `"reasoner_calls":1`, `"answer_validation":"transport_error"`, `"action_suggestion"`} {
+		if strings.Contains(stream, forbidden) {
+			t.Fatalf("empty-reference stream contains %s: %s", forbidden, stream)
+		}
+	}
+	entries := allHistoryEntries(t, h.app.store)
+	if len(entries) != 1 {
+		t.Fatalf("empty-reference history=%+v", entries)
+	}
+	entry := entries[0]
+	if entry.Kind != HistoryKindInvestigation || entry.Status != HistoryStatusFailed ||
+		entry.ModelInvoked || entry.ReasonerCalls != 0 || entry.Confidence != string(ConfidenceLow) ||
+		entry.AnswerValidation != limitation || entry.ErrorCategory != limitation ||
+		entry.ResultText != safeReasonerLimitation() {
+
+		t.Fatalf("empty-reference UI history is inaccurate: %+v", entry)
+	}
+	if got := assistantActionRowCount(t, h.app.store); got != 0 {
+		t.Fatalf("empty-reference response persisted %d assistant actions", got)
+	}
+	var actionEvents int
+	if err := h.app.store.db.QueryRow("SELECT COUNT(*) FROM action_events").Scan(&actionEvents); err != nil {
+		t.Fatal(err)
+	}
+	if actionEvents != 0 {
+		t.Fatalf("empty-reference response created %d action events", actionEvents)
+	}
+}
+
 func TestPhase2CTwoRoundEvidenceEventsSurvivePolicyBlock(t *testing.T) {
 	h := newPhase2CTestHarness(t, 5)
 	now := h.app.phase2CNow()

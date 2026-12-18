@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+const phase2CNoEvidenceReferencesLimitation = "evidence_references_unavailable"
+
 func (a *app) phase2CNow() time.Time {
 	if a != nil && a.phase2Now != nil {
 		return a.phase2Now().UTC()
@@ -234,6 +236,10 @@ func (a *app) handlePhase2CStreamForHistory(w http.ResponseWriter, r *http.Reque
 		return true
 	}
 	setSSEHeaders(w)
+	evidenceLimitation := result.EvidenceProcessingLimitation
+	if evidenceLimitation == "" && len(reasonerPacketReferenceEnum(result.Packet)) == 0 {
+		evidenceLimitation = phase2CNoEvidenceReferencesLimitation
+	}
 	evidenceMeta := map[string]any{
 		"answer_mode": "phase2c", "route": prepared.Route.ID,
 		"agent": true, "model_invoked": false,
@@ -243,15 +249,15 @@ func (a *app) handlePhase2CStreamForHistory(w http.ResponseWriter, r *http.Reque
 		"evidence_rounds":       result.EvidenceRounds,
 		"second_round_reads":    result.SecondRoundReads,
 	}
-	if result.EvidenceProcessingLimitation != "" {
-		evidenceMeta["limitation"] = result.EvidenceProcessingLimitation
+	if evidenceLimitation != "" {
+		evidenceMeta["limitation"] = evidenceLimitation
 	}
 	sendSSE(w, "meta", evidenceMeta)
 	emitPhase2CToolEvents(w, flusher, result.Plan, result.Results)
 	flusher.Flush()
 
-	if result.EvidenceProcessingLimitation != "" {
-		emitPhase2CPostEvidenceLimitation(w, flusher, result, started, result.EvidenceProcessingLimitation)
+	if evidenceLimitation != "" {
+		emitPhase2CPostEvidenceLimitation(w, flusher, result, started, evidenceLimitation)
 		return true
 	}
 	if r.Context().Err() != nil {
