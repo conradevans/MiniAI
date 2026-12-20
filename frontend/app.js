@@ -747,6 +747,14 @@
       accessRequired: false,
       notice: '',
       refreshAvailable: false,
+      detailsOpen: previous?.detailsOpen || false,
+      detailsLoaded: previous?.action.updated_at === action.updated_at && previous?.detailsLoaded || false,
+      detailsLoading: false,
+      detailsError: '',
+      timeline: previous?.action.updated_at === action.updated_at ? previous?.timeline || null : null,
+      observation: previous?.action.updated_at === action.updated_at ? previous?.observation || null : null,
+      observationLoading: false,
+      observationError: '',
     });
     renderActionCard(card);
     return card;
@@ -778,6 +786,8 @@
       card.appendChild(notice);
     }
 
+    card.appendChild(renderActionDetails(card, cardState));
+
     const controls = actionControls.controlsFor(action);
     if (controls.length || cardState.refreshAvailable) {
       const actions = makeElement('div', 'action-card-actions');
@@ -789,13 +799,214 @@
         } else if (control === 'execute') {
           actions.appendChild(actionButton('Execute restart', 'action-card-primary', cardState.pending, () => executeAction(card)));
         } else if (control === 'refresh') {
-          actions.appendChild(actionButton('Refresh status', 'action-card-secondary', cardState.pending, () => refreshActionCard(card)));
+          actions.appendChild(actionButton('Refresh action record', 'action-card-secondary', cardState.pending, () => refreshActionCard(card)));
         }
       }
       if (cardState.refreshAvailable && !controls.includes('refresh')) {
-        actions.appendChild(actionButton('Refresh status', 'action-card-secondary', cardState.pending, () => refreshActionCard(card)));
+        actions.appendChild(actionButton('Refresh action record', 'action-card-secondary', cardState.pending, () => refreshActionCard(card)));
       }
       card.appendChild(actions);
+    }
+    if (cardState.detailsOpen && !cardState.detailsLoaded && !cardState.detailsLoading) {
+      Promise.resolve().then(() => {
+        if (actionCardStates.get(card) === cardState && cardState.detailsOpen
+          && !cardState.detailsLoaded && !cardState.detailsLoading) loadActionDetails(card);
+      });
+    }
+  }
+
+  function renderActionDetails(card, cardState) {
+    const action = cardState.action;
+    const details = makeElement('details', 'action-card-details');
+    details.open = cardState.detailsOpen;
+    const summary = makeElement('summary', 'action-card-details-summary', 'Action details');
+    const content = makeElement('div', 'action-card-details-content');
+    details.append(summary, content);
+    if (details.open) renderActionDetailsContent(card, cardState, content);
+    details.addEventListener('toggle', () => {
+      if (actionCardStates.get(card) !== cardState) return;
+      cardState.detailsOpen = Boolean(details.open);
+      if (details.open && !cardState.detailsLoaded && !cardState.detailsLoading) loadActionDetails(card);
+    });
+    return details;
+  }
+
+  function renderActionDetailsContent(card, cardState, content) {
+    const action = cardState.action;
+    const details = actionControls.detailsFor(action);
+    if (!details) {
+      content.appendChild(makeElement('p', 'action-details-safe-error', 'Action details are unavailable.'));
+      return;
+    }
+
+    const facts = makeElement('dl', 'action-details-facts');
+    appendActionDetail(facts, 'Action type', details.action_type);
+    appendActionDetail(facts, 'Target', details.target);
+    appendActionDetail(facts, 'Origin', details.origin);
+    appendActionDetail(facts, 'Safety', details.safety_class);
+    appendActionDetail(facts, 'Lifecycle', details.lifecycle);
+    appendActionDetail(facts, 'Execution outcome', details.outcome);
+    appendActionDetail(facts, 'Created', formatActionTimestamp(details.created_at));
+    appendActionDetail(facts, 'Last updated', formatActionTimestamp(details.updated_at));
+    if (details.execution_started_at) appendActionDetail(facts, 'Execution started', formatActionTimestamp(details.execution_started_at));
+    if (details.execution_completed_at) appendActionDetail(facts, 'Completed', formatActionTimestamp(details.execution_completed_at));
+    if (details.outcome_recorded_at) appendActionDetail(facts, 'Outcome recorded', formatActionTimestamp(details.outcome_recorded_at));
+    if (details.duration_milliseconds !== null) appendActionDetail(facts, 'Duration', formatActionDuration(details.duration_milliseconds));
+    content.appendChild(facts);
+
+    const failure = actionControls.failureFor(action);
+    if (failure) {
+      const failureSection = makeElement('section', 'action-details-section action-details-failure');
+      failureSection.appendChild(makeElement('h4', 'action-details-heading', 'Failure information'));
+      failureSection.appendChild(makeElement('p', '', failure.explanation));
+      failureSection.appendChild(makeElement('p', 'action-details-guidance', failure.guidance));
+      failureSection.appendChild(makeElement('div', 'action-details-category', 'Category · ' + failure.category));
+      content.appendChild(failureSection);
+    }
+
+    if (action.state === 'executing') {
+      const unknown = makeElement('section', 'action-details-section action-details-unknown');
+      unknown.appendChild(makeElement('h4', 'action-details-heading', 'Outcome remains unknown'));
+      unknown.appendChild(makeElement('p', '', 'MiniAI cannot confirm whether the restart completed. This action will not automatically execute again.'));
+      unknown.appendChild(makeElement('p', '', 'Refreshing reads durable state only and does not resend the restart. A current application observation is not proof of this action’s outcome.'));
+      content.appendChild(unknown);
+    }
+
+    if (['executing', 'succeeded', 'failed'].includes(action.state)) {
+      const observation = makeElement('section', 'action-details-section action-observation');
+      observation.appendChild(makeElement('h4', 'action-details-heading', 'Current application observation'));
+      if (cardState.observationLoading) {
+        observation.appendChild(makeElement('p', 'action-details-loading', 'Reading current application state…'));
+      } else if (cardState.observation) {
+        const current = actionControls.friendlyObservationStatus(cardState.observation.status);
+        observation.appendChild(makeElement('p', 'action-observation-value', current + ' · observed ' + formatActionTimestamp(cardState.observation.observed_at)));
+        observation.appendChild(makeElement('p', 'action-observation-note', 'This read-only observation does not establish whether this restart caused the current state.'));
+      } else if (cardState.observationError) {
+        observation.appendChild(makeElement('p', 'action-details-safe-error', cardState.observationError));
+      } else {
+        observation.appendChild(makeElement('p', 'action-details-loading', 'Current state has not been observed.'));
+      }
+      observation.appendChild(actionButton('Refresh observation', 'action-card-secondary', cardState.observationLoading, () => refreshActionObservation(card)));
+      content.appendChild(observation);
+    }
+
+    const timeline = makeElement('section', 'action-details-section action-timeline');
+    timeline.appendChild(makeElement('h4', 'action-details-heading', 'Timeline'));
+    if (cardState.detailsLoading) {
+      timeline.appendChild(makeElement('p', 'action-details-loading', 'Loading durable events…'));
+    } else if (Array.isArray(cardState.timeline)) {
+      const list = makeElement('ol', 'action-timeline-list');
+      for (const event of cardState.timeline) {
+        const item = makeElement('li', 'action-timeline-item');
+        const copy = makeElement('div', 'action-timeline-copy');
+        copy.appendChild(makeElement('strong', '', event.label));
+        copy.appendChild(makeElement('span', '', formatActionTimestamp(event.timestamp)));
+        if (event.failure_category) copy.appendChild(makeElement('span', 'action-details-category', 'Category · ' + event.failure_category));
+        item.appendChild(copy);
+        list.appendChild(item);
+      }
+      timeline.appendChild(list);
+    } else {
+      timeline.appendChild(makeElement('p', 'action-details-safe-error', cardState.detailsError || 'Durable timeline unavailable.'));
+    }
+    content.appendChild(timeline);
+
+    const technical = makeElement('details', 'action-technical-details');
+    technical.appendChild(makeElement('summary', '', 'Technical reference'));
+    technical.appendChild(makeElement('div', 'action-technical-id', details.action_id));
+    content.appendChild(technical);
+  }
+
+  function appendActionDetail(list, label, value) {
+    if (!value) return;
+    const row = makeElement('div', 'action-detail-row');
+    row.appendChild(makeElement('dt', '', label));
+    row.appendChild(makeElement('dd', '', value));
+    list.appendChild(row);
+  }
+
+  function formatActionTimestamp(value) {
+    if (!value || !Number.isFinite(Date.parse(value))) return 'Unavailable';
+    return new Date(value).toLocaleString();
+  }
+
+  function formatActionDuration(milliseconds) {
+    const value = Number(milliseconds);
+    if (!Number.isFinite(value) || value < 0) return 'Unavailable';
+    if (value < 1000) return (value / 1000).toFixed(1) + 's';
+    if (value < 60000) return (value / 1000).toFixed(value < 10000 ? 1 : 0) + 's';
+    const minutes = Math.floor(value / 60000);
+    const seconds = Math.round((value % 60000) / 1000);
+    return minutes + 'm ' + seconds + 's';
+  }
+
+  async function loadActionDetails(card) {
+    const cardState = actionCardStates.get(card);
+    if (!cardState || cardState.detailsLoading) return;
+    const revision = state.conversationRevision;
+    cardState.detailsLoading = true;
+    cardState.detailsError = '';
+    if (['executing', 'succeeded', 'failed'].includes(cardState.action.state)) {
+      cardState.observationLoading = true;
+      cardState.observationError = '';
+      cardState.observation = null;
+    }
+    renderActionCard(card);
+
+    const action = cardState.action;
+    const timelineRequest = adminActionFetch(actionControls.requestFor('timeline', action.action_id));
+    const observationRequest = ['executing', 'succeeded', 'failed'].includes(action.state)
+      ? adminActionFetch(actionControls.requestFor('observation', action.action_id))
+      : Promise.resolve(null);
+    const [timelineResult, observationResult] = await Promise.allSettled([timelineRequest, observationRequest]);
+    if (!actionCardStillCurrent(card, cardState, revision)) return;
+
+    if (timelineResult.status === 'fulfilled') {
+      cardState.timeline = actionControls.timelineFrom(timelineResult.value, action.action_id, action.state);
+      if (!cardState.timeline) cardState.detailsError = 'Durable timeline could not be safely validated.';
+    } else {
+      cardState.detailsError = timelineResult.reason?.status === 401 || timelineResult.reason?.status === 403
+        ? 'Administrator access is required to read the durable timeline.'
+        : 'Durable timeline unavailable.';
+    }
+    if (observationResult.status === 'fulfilled' && observationResult.value) {
+      cardState.observation = actionControls.observationFrom(observationResult.value, action);
+      if (!cardState.observation) cardState.observationError = 'Current observation could not be safely validated.';
+    } else if (observationResult.status === 'rejected') {
+      cardState.observationError = observationResult.reason?.status === 401 || observationResult.reason?.status === 403
+        ? 'Administrator access is required to read the current observation.'
+        : 'Current application observation unavailable.';
+    }
+    cardState.detailsLoading = false;
+    cardState.observationLoading = false;
+    cardState.detailsLoaded = true;
+    renderActionCard(card);
+  }
+
+  async function refreshActionObservation(card) {
+    const cardState = actionCardStates.get(card);
+    if (!cardState || cardState.observationLoading) return;
+    const revision = state.conversationRevision;
+    const action = cardState.action;
+    cardState.observationLoading = true;
+    cardState.observationError = '';
+    cardState.observation = null;
+    renderActionCard(card);
+    try {
+      const value = await adminActionFetch(actionControls.requestFor('observation', action.action_id));
+      if (!actionCardStillCurrent(card, cardState, revision)) return;
+      cardState.observation = actionControls.observationFrom(value, action);
+      if (!cardState.observation) cardState.observationError = 'Current observation could not be safely validated.';
+    } catch (error) {
+      if (!actionCardStillCurrent(card, cardState, revision)) return;
+      cardState.observationError = error.status === 401 || error.status === 403
+        ? 'Administrator access is required to read the current observation.'
+        : 'Current application observation unavailable.';
+    } finally {
+      if (actionCardStillCurrent(card, cardState, revision)) {
+        cardState.observationLoading = false;
+        renderActionCard(card);
+      }
     }
   }
 
@@ -872,8 +1083,9 @@
     cardState.notice = 'Refreshing action state…';
     cardState.refreshAvailable = false;
     renderActionCard(card);
-    await reconcileActionCard(card, cardState, revision);
+    const refreshed = await reconcileActionCard(card, cardState, revision);
     if (actionCardStillCurrent(card, cardState, revision)) {
+      if (refreshed) cardState.notice = 'Durable action record refreshed. No restart was resent.';
       cardState.pending = false;
       renderActionCard(card);
     }
@@ -884,6 +1096,7 @@
       const body = await adminActionFetch(actionControls.requestFor('refresh', cardState.action.action_id));
       if (!actionCardStillCurrent(card, cardState, revision)) return;
       if (!applyAuthoritativeAction(card, cardState, body)) throw new Error('invalid action response');
+      return true;
     } catch (error) {
       if (!actionCardStillCurrent(card, cardState, revision)) return;
       if (error.status === 401 || error.status === 403) {
@@ -893,6 +1106,7 @@
         cardState.notice = 'Action state could not be verified. Refresh status before trying again.';
         cardState.refreshAvailable = true;
       }
+      return false;
     }
   }
 
@@ -900,10 +1114,18 @@
     const historyId = card.closest('.message.assistant')?.dataset.historyId || '';
     const action = actionControls?.restoredAction(value, historyId);
     if (!action || action.action_id !== cardState.action.action_id) return false;
+    const changed = action.updated_at !== cardState.action.updated_at || action.state !== cardState.action.state;
     cardState.action = action;
     cardState.accessRequired = false;
     cardState.notice = '';
     cardState.refreshAvailable = false;
+    if (changed) {
+      cardState.detailsLoaded = false;
+      cardState.detailsError = '';
+      cardState.timeline = null;
+      cardState.observation = null;
+      cardState.observationError = '';
+    }
     return true;
   }
 

@@ -8,8 +8,11 @@
   'use strict';
 
   const actionIDPattern = /^action_[0-9a-f]{32}$/;
+  const actionEventIDPattern = /^action_event_[0-9a-f]{32}$/;
   const applicationIDPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
   const historyIDPattern = /^[A-Za-z0-9_-]{1,128}$/;
+  const observationStatusPattern = /^[a-z][a-z0-9_-]{0,63}$/;
+  const timestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
   const supportedStates = new Set([
     'awaiting_confirmation',
     'authorized',
@@ -21,23 +24,63 @@
   const failureMessages = Object.freeze({
     upstream_unavailable: 'MiniDeploy could not be reached before the restart was sent.',
     upstream_rejected: 'MiniDeploy rejected the restart request.',
-    timeout: 'The restart request timed out before it could be completed.',
-    invalid_response: 'MiniDeploy did not return a usable restart result.',
+    timeout: 'MiniAI stopped waiting before it could confirm a final restart result.',
+    invalid_response: 'MiniDeploy returned a restart response MiniAI could not safely validate.',
     internal_error: 'MiniAI could not record a confirmed restart result.',
   });
+  const failureGuidance = Object.freeze({
+    upstream_unavailable: 'Check MiniDeploy availability before creating another action.',
+    upstream_rejected: 'Review the target application and deployment state before creating another action.',
+    timeout: 'Inspect the current application state and durable timeline. Do not resend this action.',
+    invalid_response: 'Inspect the current application state and durable timeline before creating another action.',
+    internal_error: 'Inspect MiniAI health and the durable action record before creating another action.',
+  });
+  const unknownFailureMessages = Object.freeze({
+    upstream_unavailable: 'MiniAI lost contact with MiniDeploy after dispatch may have begun, so the final result is unknown.',
+    upstream_rejected: 'MiniDeploy rejected the request, but MiniAI cannot prove whether the restart took effect.',
+    timeout: failureMessages.timeout,
+    invalid_response: failureMessages.invalid_response,
+    internal_error: failureMessages.internal_error,
+  });
+  const eventShapes = Object.freeze({
+    proposal_created: { from: null, to: 'awaiting_confirmation', label: 'Recommendation created' },
+    policy_authorized_on_creation: { from: null, to: 'authorized', label: 'Restart authorized' },
+    confirmation_granted: { from: 'awaiting_confirmation', to: 'authorized', label: 'Confirmation granted' },
+    cancelled: { from: 'awaiting_confirmation', to: 'cancelled', label: 'Recommendation dismissed' },
+    execution_started: { from: 'authorized', to: 'executing', label: 'Execution started' },
+    execution_succeeded: { from: 'executing', to: 'succeeded', label: 'Restart succeeded' },
+    execution_failed: { from: 'executing', to: 'failed', label: 'Restart failed', failure: true },
+    execution_outcome_unknown: { from: 'executing', to: 'executing', label: 'Outcome became unknown', failure: true },
+  });
+
+  function validTimestamp(value) {
+    return typeof value === 'string' && value.length <= 64
+      && timestampPattern.test(value) && Number.isFinite(Date.parse(value));
+  }
 
   function executionFields(value) {
     const expected = { succeeded: 'succeeded', failed: 'failed', executing: 'outcome_unknown' }[value.state] || '';
     if (value.execution_outcome && value.execution_outcome !== expected) return null;
     if (value.failure_category && !Object.hasOwn(failureMessages, value.failure_category)) return null;
     if (value.failure_category && expected !== 'failed' && expected !== 'outcome_unknown') return null;
+    if (expected === 'failed' && !value.failure_category) return null;
     const fields = { execution_outcome: expected, failure_category: value.failure_category || '' };
-    for (const key of ['execution_started_at', 'execution_completed_at', 'outcome_recorded_at', 'updated_at']) {
+    for (const key of ['created_at', 'updated_at', 'execution_started_at', 'execution_completed_at', 'outcome_recorded_at']) {
       if (value[key] !== undefined) {
-        if (typeof value[key] !== 'string' || !Number.isFinite(Date.parse(value[key]))) return null;
+        if (!validTimestamp(value[key])) return null;
         fields[key] = value[key];
       }
     }
+    if (!expected && (fields.failure_category || fields.execution_started_at
+      || fields.execution_completed_at || fields.outcome_recorded_at)) return null;
+    if (fields.created_at && fields.updated_at
+      && Date.parse(fields.updated_at) < Date.parse(fields.created_at)) return null;
+    if (fields.created_at && fields.execution_started_at
+      && Date.parse(fields.execution_started_at) < Date.parse(fields.created_at)) return null;
+    if (fields.execution_completed_at && (!fields.execution_started_at
+      || Date.parse(fields.execution_completed_at) < Date.parse(fields.execution_started_at))) return null;
+    if (fields.outcome_recorded_at && (!fields.execution_started_at
+      || Date.parse(fields.outcome_recorded_at) < Date.parse(fields.execution_started_at))) return null;
     return fields;
   }
 
@@ -73,7 +116,12 @@
     if (typeof value.reason !== 'string') return null;
     const reason = value.reason.trim();
     if (!reason || Array.from(reason).length > 240 || /[\u0000-\u001f\u007f]/.test(reason)) return null;
-    return { ...normalizedBase(value), reason };
+    return {
+      ...normalizedBase(value),
+      origin: 'assistant_suggested',
+      safety_class: 'recoverable',
+      reason,
+    };
   }
 
   function consumeDoneAction(done, render) {
@@ -111,7 +159,7 @@
       case 'authorized':
         return { label: 'Restart authorized', status: 'The restart is authorized but has not run yet.' };
       case 'executing':
-        return { label: 'Restart outcome unknown', status: 'MiniAI cannot confirm whether the restart completed. Refresh status to check the recorded result. The restart will not be sent again.' };
+        return { label: 'Restart outcome unknown', status: 'MiniAI cannot confirm whether the restart completed. Refresh reads the durable record only; the restart will not be sent again.' };
       case 'succeeded':
         return { label: 'Restart completed', status: 'The restart completed successfully.' };
       case 'failed':
@@ -131,11 +179,123 @@
     return [];
   }
 
+  function detailsFor(action) {
+    if (!supportedBase(action)) return null;
+    const lifecycle = {
+      awaiting_confirmation: 'Awaiting confirmation',
+      authorized: 'Authorized',
+      executing: 'Executing / outcome unknown',
+      succeeded: 'Succeeded',
+      failed: 'Failed',
+      cancelled: 'Cancelled',
+    }[action.state];
+    const outcome = {
+      awaiting_confirmation: 'Not started',
+      authorized: 'Not started',
+      executing: 'Unknown',
+      succeeded: 'Succeeded',
+      failed: 'Failed',
+      cancelled: 'Not run',
+    }[action.state];
+    let durationMilliseconds = null;
+    if ((action.state === 'succeeded' || action.state === 'failed')
+      && validTimestamp(action.execution_started_at)
+      && validTimestamp(action.execution_completed_at)) {
+      const duration = Date.parse(action.execution_completed_at) - Date.parse(action.execution_started_at);
+      if (Number.isFinite(duration) && duration >= 0) durationMilliseconds = duration;
+    }
+    return {
+      action_type: 'Restart application',
+      target: action.target.id,
+      origin: action.origin === 'assistant_suggested' ? 'Assistant suggestion' : 'Direct user',
+      safety_class: action.safety_class === 'recoverable' ? 'Recoverable' : '',
+      lifecycle,
+      outcome,
+      created_at: action.created_at || '',
+      updated_at: action.updated_at || '',
+      execution_started_at: action.execution_started_at || '',
+      execution_completed_at: action.execution_completed_at || '',
+      outcome_recorded_at: action.outcome_recorded_at || '',
+      duration_milliseconds: durationMilliseconds,
+      action_id: action.action_id,
+    };
+  }
+
+  function failureFor(action) {
+    if (!supportedBase(action) || !Object.hasOwn(failureMessages, action.failure_category)) return null;
+    return {
+      category: action.failure_category,
+      explanation: action.state === 'executing'
+        ? unknownFailureMessages[action.failure_category]
+        : failureMessages[action.failure_category],
+      guidance: failureGuidance[action.failure_category],
+    };
+  }
+
+  function timelineFrom(value, actionID, expectedState = '') {
+    if (!actionIDPattern.test(actionID || '') || !value || typeof value !== 'object'
+      || Array.isArray(value) || value.action_id !== actionID || !Array.isArray(value.events)
+      || (expectedState && !supportedStates.has(expectedState))) return null;
+    const timeline = [];
+    const eventIDs = new Set();
+    let previousTimestamp = -Infinity;
+    let previousState = null;
+    for (let index = 0; index < value.events.length; index += 1) {
+      const event = value.events[index];
+      const shape = event && typeof event === 'object' && !Array.isArray(event)
+        ? eventShapes[event.event_type] : null;
+      if (!shape || !actionEventIDPattern.test(event.event_id || '') || eventIDs.has(event.event_id)
+        || event.ordinal !== index || event.from_state !== shape.from || event.to_state !== shape.to
+        || event.from_state !== previousState || !validTimestamp(event.timestamp)) return null;
+      const timestamp = Date.parse(event.timestamp);
+      if (timestamp < previousTimestamp) return null;
+      previousTimestamp = timestamp;
+      previousState = event.to_state;
+      eventIDs.add(event.event_id);
+      const category = event.failure_category || '';
+      if (shape.failure) {
+        if (!Object.hasOwn(failureMessages, category)) return null;
+      } else if (category) return null;
+      timeline.push({
+        label: shape.label,
+        timestamp: event.timestamp,
+        failure_category: category,
+      });
+    }
+    return timeline.length && (!expectedState || previousState === expectedState) ? timeline : null;
+  }
+
+  function observationFrom(value, action) {
+    if (!supportedBase(action) || !['executing', 'succeeded', 'failed'].includes(action.state)
+      || !value || typeof value !== 'object' || Array.isArray(value)
+      || value.action_id !== action.action_id
+      || !value.target || typeof value.target !== 'object' || Array.isArray(value.target)
+      || value.target.type !== action.target.type || value.target.id !== action.target.id
+      || typeof value.status !== 'string' || !observationStatusPattern.test(value.status)
+      || !validTimestamp(value.observed_at)) return null;
+    return { status: value.status, observed_at: value.observed_at };
+  }
+
+  function friendlyObservationStatus(value) {
+    const labels = {
+      running: 'Running', healthy: 'Healthy', stopped: 'Stopped', exited: 'Exited',
+      failed: 'Failed', restarting: 'Restarting', degraded: 'Degraded', unknown: 'Unknown',
+      'database-detached': 'Database detached',
+    };
+    return labels[value] || value.split(/[-_]/).map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(' ');
+  }
+
   function requestFor(control, actionID) {
     if (!actionIDPattern.test(actionID || '')) return null;
     const base = `/api/admin/actions/${encodeURIComponent(actionID)}`;
     if (control === 'refresh') {
       return { method: 'GET', path: base, body: '' };
+    }
+    if (control === 'timeline') {
+      return { method: 'GET', path: `${base}/events`, body: '' };
+    }
+    if (control === 'observation') {
+      return { method: 'GET', path: `${base}/observation`, body: '' };
     }
     if (control === 'confirm') {
       return { method: 'POST', path: `${base}/confirm`, body: '{"confirm":true}' };
@@ -155,6 +315,11 @@
     restoredAction,
     presentationFor,
     controlsFor,
+    detailsFor,
+    failureFor,
+    timelineFrom,
+    observationFrom,
+    friendlyObservationStatus,
     requestFor,
   });
 });

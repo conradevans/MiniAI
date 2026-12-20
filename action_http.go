@@ -80,6 +80,7 @@ func (a *app) registerAdminActionRoutes(
 	mux.HandleFunc("GET /api/admin/actions", a.handleGetAdminHistoryActions)
 	mux.HandleFunc("GET /api/admin/actions/{action_id}", a.handleGetAdminAction)
 	mux.HandleFunc("GET /api/admin/actions/{action_id}/events", a.handleGetAdminActionEvents)
+	mux.HandleFunc("GET /api/admin/actions/{action_id}/observation", a.handleGetAdminActionObservation)
 	mux.HandleFunc("POST /api/admin/actions/{action_id}/confirm", a.handleConfirmAdminAction)
 	mux.HandleFunc("POST /api/admin/actions/{action_id}/cancel", a.handleCancelAdminAction)
 	mux.HandleFunc("POST /api/admin/actions/{action_id}/execute", a.handleExecuteAdminRestart(restartExecutor))

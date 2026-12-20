@@ -11,7 +11,7 @@ const controls = require('./frontend/action_controls.js');
 class Element {
   constructor(tag = 'div', root = false) {
     Object.assign(this, { tagName: tag, root, children: [], parent: null,
-      dataset: {}, style: {}, events: {}, className: '', value: '', disabled: false, text: '' });
+      dataset: {}, style: {}, events: {}, className: '', value: '', disabled: false, open: false, text: '' });
     this.classList = {
       add: (name) => { this.className += ' ' + name; },
       remove: (name) => { this.className = this.className.split(' ').filter((v) => v !== name).join(' '); },
@@ -44,17 +44,67 @@ class Element {
   closest(selector) { return this.matches(selector) ? this : this.parent?.closest(selector); }
   focus() {}
   scrollTo() {}
-  click() { if (!this.disabled) this.events.click?.({ preventDefault() {}, stopPropagation() {} }); }
+  click() {
+    if (this.disabled) return;
+    if (this.tagName === 'summary' && this.parent?.tagName === 'details') {
+      this.parent.open = !this.parent.open;
+      this.parent.events.toggle?.({});
+      return;
+    }
+    this.events.click?.({ preventDefault() {}, stopPropagation() {} });
+  }
 }
 
 const id = 'action_0123456789abcdef0123456789abcdef';
 const historyID = 'history_test';
-function record(state, category = '') {
+const eventID = (ordinal) => 'action_event_' + String(ordinal + 1).padStart(32, '0');
+function record(state, category = '', overrides = {}) {
+  const execution = {
+    executing: {
+      execution_outcome: 'outcome_unknown', execution_started_at: '2026-12-19T22:27:00.000Z',
+      outcome_recorded_at: category ? '2026-12-19T22:29:00.000Z' : undefined,
+    },
+    failed: {
+      execution_outcome: 'failed', execution_started_at: '2026-12-19T22:27:00.000Z',
+      execution_completed_at: '2026-12-19T22:27:00.200Z', outcome_recorded_at: '2026-12-19T22:27:00.200Z',
+    },
+    succeeded: {
+      execution_outcome: 'succeeded', execution_started_at: '2026-12-19T22:27:00.000Z',
+      execution_completed_at: '2026-12-19T22:27:00.200Z', outcome_recorded_at: '2026-12-19T22:27:00.200Z',
+    },
+  }[state] || {};
   return { action_id: id, kind: 'restart_application', origin: 'assistant_suggested', safety_class: 'recoverable',
     target: { type: 'application', id: 'miniai-restart-canary' }, history_id: historyID,
     confirmation_required: true, warning_required: false, supports_execution: true, state,
-    execution_outcome: { executing: 'outcome_unknown', failed: 'failed', succeeded: 'succeeded' }[state],
-    failure_category: category };
+    created_at: '2026-12-19T22:26:58.000Z',
+    updated_at: ({ awaiting_confirmation: '2026-12-19T22:26:58.000Z', authorized: '2026-12-19T22:26:59.000Z',
+      executing: category ? '2026-12-19T22:29:00.000Z' : '2026-12-19T22:27:00.000Z',
+      failed: '2026-12-19T22:27:00.200Z', succeeded: '2026-12-19T22:27:00.200Z',
+      cancelled: '2026-12-19T22:26:59.000Z' })[state],
+    ...execution, failure_category: category, ...overrides };
+}
+function eventsFor(action) {
+  const events = [
+    { event_id: eventID(0), event_type: 'proposal_created', from_state: null, to_state: 'awaiting_confirmation', ordinal: 0, timestamp: action.created_at },
+  ];
+  if (action.state === 'cancelled') {
+    events.push({ event_id: eventID(1), event_type: 'cancelled', from_state: 'awaiting_confirmation', to_state: 'cancelled', ordinal: 1, timestamp: action.updated_at });
+    return { action_id: id, events };
+  }
+  if (action.state !== 'awaiting_confirmation') {
+    events.push({ event_id: eventID(1), event_type: 'confirmation_granted', from_state: 'awaiting_confirmation', to_state: 'authorized', ordinal: 1, timestamp: '2026-12-19T22:26:59.000Z' });
+  }
+  if (['executing', 'failed', 'succeeded'].includes(action.state)) {
+    events.push({ event_id: eventID(2), event_type: 'execution_started', from_state: 'authorized', to_state: 'executing', ordinal: 2, timestamp: action.execution_started_at });
+  }
+  if (action.state === 'failed') {
+    events.push({ event_id: eventID(3), event_type: 'execution_failed', from_state: 'executing', to_state: 'failed', ordinal: 3, timestamp: action.outcome_recorded_at, failure_category: action.failure_category });
+  } else if (action.state === 'succeeded') {
+    events.push({ event_id: eventID(3), event_type: 'execution_succeeded', from_state: 'executing', to_state: 'succeeded', ordinal: 3, timestamp: action.outcome_recorded_at });
+  } else if (action.state === 'executing' && action.failure_category) {
+    events.push({ event_id: eventID(3), event_type: 'execution_outcome_unknown', from_state: 'executing', to_state: 'executing', ordinal: 3, timestamp: action.outcome_recorded_at, failure_category: action.failure_category });
+  }
+  return { action_id: id, events };
 }
 const flush = async () => { for (let i = 0; i < 12; i++) await new Promise((resolve) => setImmediate(resolve)); };
 
@@ -78,6 +128,10 @@ async function loadPage(server, executeGate = null, executeResponse = null) {
       status = body.state === 'failed' ? 502 : body.state === 'executing' ? 202 : 200;
     }
     else if (path.startsWith('/api/admin/actions?')) body = { history_id: historyID, actions: [server.action] };
+    else if (path.endsWith('/events')) body = server.events || eventsFor(server.action);
+    else if (path.endsWith('/observation')) body = server.observation || {
+      action_id: id, target: server.action.target, status: 'running', observed_at: '2026-12-19T22:30:00.000Z',
+    };
     else if (path.startsWith('/api/admin/actions/')) body = server.action;
     else if (path.startsWith('/api/v1/chats?')) body = { chats: [{ id: 'chat', title: 'canary', updated_at: '2026-11-17' }] };
     else if (path === '/api/v1/chats/chat') body = { chat: { id: 'chat' }, messages: [{ role: 'assistant', content: 'Canary investigation', history_entry_id: historyID }] };
@@ -92,6 +146,14 @@ async function loadPage(server, executeGate = null, executeResponse = null) {
   await flush();
   return { requests, conversation: roots.get('conversation'), button(label) {
     return roots.get('conversation').querySelectorAll('button').find((button) => button.textContent === label);
+  }, details() {
+    return roots.get('conversation').querySelector('.action-card-details');
+  }, openDetails() {
+    const details = roots.get('conversation').querySelector('.action-card-details');
+    if (!details.open) details.querySelector('summary').click();
+  }, closeDetails() {
+    const details = roots.get('conversation').querySelector('.action-card-details');
+    if (details.open) details.querySelector('summary').click();
   } };
 }
 
@@ -107,7 +169,7 @@ test('actual page reload restores failed, unknown and success cards using GET on
     if (state === 'failed') assert.match(page.conversation.textContent, /rejected/);
     assert.equal(page.button('Execute restart'), undefined);
     if (state === 'executing') {
-      page.button('Refresh status').click();
+      page.button('Refresh action record').click();
       await flush();
       assert.match(page.conversation.textContent, /cannot confirm/);
       assert.equal(page.requests.filter((r) => r.path === '/api/admin/actions/' + id).length, 1);
@@ -136,7 +198,7 @@ test('actual confirm is authorization only; double execute sends one POST and pr
   await flush();
   assert.equal(page.requests.filter((r) => r.path.endsWith('/execute')).length, 1);
   assert.match(page.conversation.textContent, /Restart outcome unknown/);
-  page.button('Refresh status').click();
+  page.button('Refresh action record').click();
   await flush();
   assert.equal(page.requests.filter((r) => r.method === 'POST').length, 2);
   assert.equal(page.button('Execute restart'), undefined);
@@ -158,4 +220,129 @@ test('a gateway HTML error reconciles durable failure with GET and never retries
     { method: 'GET', path: '/api/admin/actions/' + id },
   ]);
   assert.equal(page.button('Execute restart'), undefined);
+});
+
+test('successful restored action stays compact and expands into GET-only durable details', async () => {
+  const server = { action: record('succeeded') };
+  const page = await loadPage(server);
+  assert.match(page.conversation.textContent, /Restart completed/);
+  assert.match(page.conversation.textContent, /Action details/);
+  assert.doesNotMatch(page.conversation.textContent, /Action type|Timeline|Current application observation/);
+  assert.equal(page.button('Confirm restart'), undefined);
+  assert.equal(page.button('Execute restart'), undefined);
+
+  page.openDetails();
+  await flush();
+  assert.match(page.conversation.textContent, /Action type Restart application/);
+  assert.match(page.conversation.textContent, /Target miniai-restart-canary/);
+  assert.match(page.conversation.textContent, /Execution outcome Succeeded/);
+  assert.match(page.conversation.textContent, /Duration 0\.2s/);
+  assert.match(page.conversation.textContent, /Recommendation created/);
+  assert.match(page.conversation.textContent, /Confirmation granted/);
+  assert.match(page.conversation.textContent, /Execution started/);
+  assert.match(page.conversation.textContent, /Restart succeeded/);
+  assert.match(page.conversation.textContent, /Current application observation/);
+  assert.match(page.conversation.textContent, /Running · observed/);
+  assert.match(page.conversation.textContent, /does not establish whether this restart caused/);
+  assert.deepEqual(page.requests.filter((request) => request.path.startsWith('/api/admin/actions/' + id)), [
+    { method: 'GET', path: '/api/admin/actions/' + id + '/events' },
+    { method: 'GET', path: '/api/admin/actions/' + id + '/observation' },
+  ]);
+  assert.ok(page.requests.every((request) => request.method === 'GET'));
+
+  const requestCount = page.requests.length;
+  page.closeDetails();
+  await flush();
+  assert.equal(page.requests.length, requestCount);
+  page.openDetails();
+  await flush();
+  assert.equal(page.requests.length, requestCount);
+
+  page.button('Refresh observation').click();
+  await flush();
+  assert.equal(page.requests.filter((request) => request.path.endsWith('/observation')).length, 2);
+  assert.ok(page.requests.every((request) => request.method === 'GET'));
+
+  const reloaded = await loadPage(server);
+  reloaded.openDetails();
+  await flush();
+  assert.match(reloaded.conversation.textContent, /Restart succeeded/);
+  assert.equal(reloaded.requests.filter((request) => request.path.endsWith('/events')).length, 1);
+  assert.ok(reloaded.requests.every((request) => request.method === 'GET'));
+});
+
+test('failed details show only closed category guidance and no terminal controls', async () => {
+  const server = { action: record('failed', 'upstream_rejected') };
+  const page = await loadPage(server);
+  page.openDetails();
+  await flush();
+  assert.match(page.conversation.textContent, /Restart failed/);
+  assert.match(page.conversation.textContent, /MiniDeploy rejected the restart request/);
+  assert.match(page.conversation.textContent, /Review the target application and deployment state/);
+  assert.match(page.conversation.textContent, /Category · upstream_rejected/);
+  assert.equal(page.button('Confirm restart'), undefined);
+  assert.equal(page.button('Execute restart'), undefined);
+  assert.equal(page.button('Retry'), undefined);
+  assert.ok(page.button('Refresh observation'));
+  assert.ok(page.requests.every((request) => request.method === 'GET'));
+});
+
+test('unknown action keeps durable uncertainty despite a running current observation', async () => {
+  const server = { action: record('executing', 'timeout') };
+  const page = await loadPage(server);
+  page.openDetails();
+  await flush();
+  assert.match(page.conversation.textContent, /Restart outcome unknown/);
+  assert.match(page.conversation.textContent, /Execution outcome Unknown/);
+  assert.match(page.conversation.textContent, /Current application observation/);
+  assert.match(page.conversation.textContent, /Running · observed/);
+  assert.match(page.conversation.textContent, /does not establish whether this restart caused/);
+  assert.match(page.conversation.textContent, /will not automatically execute again/);
+  assert.equal(page.button('Execute restart'), undefined);
+  assert.ok(page.button('Refresh action record'));
+  page.button('Refresh action record').click();
+  await flush();
+  assert.match(page.conversation.textContent, /Restart outcome unknown/);
+  assert.match(page.conversation.textContent, /No restart was resent/);
+  assert.equal(page.button('Execute restart'), undefined);
+  assert.ok(page.requests.every((request) => request.method === 'GET'));
+});
+
+test('cancelled details load timeline only and terminal controls stay absent', async () => {
+  const server = { action: record('cancelled') };
+  const page = await loadPage(server);
+  page.openDetails();
+  await flush();
+  assert.match(page.conversation.textContent, /Restart dismissed/);
+  assert.match(page.conversation.textContent, /Recommendation dismissed/);
+  assert.equal(page.button('Confirm restart'), undefined);
+  assert.equal(page.button('Execute restart'), undefined);
+  assert.equal(page.button('Refresh observation'), undefined);
+  assert.equal(page.requests.filter((request) => request.path.endsWith('/events')).length, 1);
+  assert.equal(page.requests.filter((request) => request.path.endsWith('/observation')).length, 0);
+  assert.ok(page.requests.every((request) => request.method === 'GET'));
+});
+
+test('malformed detail payloads fail closed without rendering private or script-shaped content', async () => {
+  const server = {
+    action: record('executing', 'timeout'),
+    events: { action_id: id, events: [{
+      event_id: eventID(0), event_type: '<script>private-event</script>', from_state: null,
+      to_state: 'awaiting_confirmation', ordinal: 0, timestamp: '2026-12-19T22:26:58Z',
+      raw_error: 'secret-token',
+    }] },
+    observation: {
+      action_id: id, target: { type: 'application', id: 'miniai-restart-canary' },
+      status: '<script>private-status</script>', observed_at: '2026-12-19T22:30:00Z',
+      upstream_error: 'secret-token',
+    },
+  };
+  const page = await loadPage(server);
+  page.openDetails();
+  await flush();
+  assert.match(page.conversation.textContent, /Durable timeline could not be safely validated/);
+  assert.match(page.conversation.textContent, /Current observation could not be safely validated/);
+  assert.doesNotMatch(page.conversation.textContent, /script|private-event|private-status|secret-token|upstream_error/);
+  assert.equal(page.button('Execute restart'), undefined);
+  assert.ok(page.requests.every((request) => request.method === 'GET'));
 });
