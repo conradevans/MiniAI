@@ -194,6 +194,7 @@ test('expanded details expose safe durable fields and derive duration only for k
 
   for (const malformed of [
     { created_at: 'not-a-time' },
+    { created_at: '2026-02-30T00:00:00Z' },
     { created_at: '2026-12-20T00:00:00Z', updated_at: '2026-12-19T00:00:00Z' },
     { execution_completed_at: '2026-12-19T22:27:00Z' },
     { execution_started_at: '2026-12-19T22:28:00Z', execution_completed_at: '2026-12-19T22:27:00Z' },
@@ -242,6 +243,7 @@ test('durable event timeline keeps authoritative order and humanizes only valid 
     (copy) => { copy[1].event_type = 'private_event'; },
     (copy) => { copy[1].from_state = 'authorized'; },
     (copy) => { copy[1].timestamp = 'bad'; },
+    (copy) => { copy[1].timestamp = '2026-02-30T22:26:59Z'; },
     (copy) => { copy[1].timestamp = '2026-12-19T22:26:57Z'; },
     (copy) => { copy[1].failure_category = '<script>secret</script>'; },
     (copy) => { copy.splice(1, 1); copy.forEach((event, index) => { event.ordinal = index; }); },
@@ -293,10 +295,13 @@ test('current observation stays separate from an unknown execution outcome and e
     method: 'GET', path: '/api/admin/actions/' + actionID + '/observation', body: '',
   });
   assert.equal(controls.requestFor('retry', actionID), null);
+  assert.equal(controls.friendlyObservationStatus('private_secret'), 'Unavailable');
 
   for (const malformed of [
     { status: '<script>secret</script>' },
+    { status: 'private_secret' },
     { observed_at: 'not-a-time' },
+    { observed_at: '2026-02-30T22:30:00Z' },
     { action_id: 'action_' + 'f'.repeat(32) },
     { target: { type: 'application', id: 'another-app' } },
   ]) {
@@ -307,4 +312,20 @@ test('current observation stays separate from an unknown execution outcome and e
       ...malformed,
     }, action), null);
   }
+});
+
+test('a running observation cannot relabel a failed execution outcome', () => {
+  const action = controls.restoredAction(restoredAction('failed', {
+    execution_outcome: 'failed', failure_category: 'upstream_rejected',
+  }), historyID);
+  const observation = controls.observationFrom({
+    action_id: actionID,
+    target: { type: 'application', id: 'myscheduler' },
+    status: 'running',
+    observed_at: '2026-12-19T22:30:00Z',
+  }, action);
+  assert.deepEqual(observation, { status: 'running', observed_at: '2026-12-19T22:30:00Z' });
+  assert.equal(action.execution_outcome, 'failed');
+  assert.equal(controls.presentationFor(action).label, 'Restart failed');
+  assert.deepEqual(controls.controlsFor(action), []);
 });

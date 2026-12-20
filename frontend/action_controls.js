@@ -11,8 +11,7 @@
   const actionEventIDPattern = /^action_event_[0-9a-f]{32}$/;
   const applicationIDPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
   const historyIDPattern = /^[A-Za-z0-9_-]{1,128}$/;
-  const observationStatusPattern = /^[a-z][a-z0-9_-]{0,63}$/;
-  const timestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+  const timestampPattern = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
   const supportedStates = new Set([
     'awaiting_confirmation',
     'authorized',
@@ -52,10 +51,26 @@
     execution_failed: { from: 'executing', to: 'failed', label: 'Restart failed', failure: true },
     execution_outcome_unknown: { from: 'executing', to: 'executing', label: 'Outcome became unknown', failure: true },
   });
+  const observationStatusLabels = Object.freeze({
+    created: 'Created', running: 'Running', paused: 'Paused', restarting: 'Restarting',
+    removing: 'Removing', stopped: 'Stopped', exited: 'Exited', dead: 'Dead',
+    failed: 'Failed', missing: 'Missing', healthy: 'Healthy', degraded: 'Degraded',
+    unhealthy: 'Unhealthy', unavailable: 'Unavailable', unknown: 'Unknown',
+    'database-detached': 'Database detached',
+  });
 
   function validTimestamp(value) {
-    return typeof value === 'string' && value.length <= 64
-      && timestampPattern.test(value) && Number.isFinite(Date.parse(value));
+    if (typeof value !== 'string' || value.length > 64) return false;
+    const match = timestampPattern.exec(value);
+    if (!match) return false;
+    const [year, month, day, hour, minute, second, offsetHour, offsetMinute] = [
+      match[1], match[2], match[3], match[4], match[5], match[6], match[8] || '0', match[9] || '0',
+    ].map(Number);
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    return month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth[month - 1]
+      && hour <= 23 && minute <= 59 && second <= 59
+      && offsetHour <= 23 && offsetMinute <= 59 && Number.isFinite(Date.parse(value));
   }
 
   function executionFields(value) {
@@ -271,18 +286,13 @@
       || value.action_id !== action.action_id
       || !value.target || typeof value.target !== 'object' || Array.isArray(value.target)
       || value.target.type !== action.target.type || value.target.id !== action.target.id
-      || typeof value.status !== 'string' || !observationStatusPattern.test(value.status)
+      || typeof value.status !== 'string' || !Object.hasOwn(observationStatusLabels, value.status)
       || !validTimestamp(value.observed_at)) return null;
     return { status: value.status, observed_at: value.observed_at };
   }
 
   function friendlyObservationStatus(value) {
-    const labels = {
-      running: 'Running', healthy: 'Healthy', stopped: 'Stopped', exited: 'Exited',
-      failed: 'Failed', restarting: 'Restarting', degraded: 'Degraded', unknown: 'Unknown',
-      'database-detached': 'Database detached',
-    };
-    return labels[value] || value.split(/[-_]/).map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(' ');
+    return observationStatusLabels[value] || 'Unavailable';
   }
 
   function requestFor(control, actionID) {

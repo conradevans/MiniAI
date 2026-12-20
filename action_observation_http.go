@@ -3,12 +3,9 @@ package main
 import (
 	"errors"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 )
-
-var adminActionObservationStatusPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
 
 type adminActionObservationResponse struct {
 	ActionID   ActionID                  `json:"action_id"`
@@ -18,6 +15,11 @@ type adminActionObservationResponse struct {
 }
 
 func (a *app) handleGetAdminActionObservation(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
 	id := ActionID(r.PathValue("action_id"))
 	if !validActionID(id) {
 		writeError(w, http.StatusBadRequest, "invalid action observation request")
@@ -31,6 +33,7 @@ func (a *app) handleGetAdminActionObservation(w http.ResponseWriter, r *http.Req
 	proposal := record.Proposal
 	target := proposal.Target()
 	if proposal.Kind() != ActionKindRestartApplication ||
+		!record.SupportsExecution ||
 		target.Type != ActionTargetApplication ||
 		!validActionApplicationTargetID(target.ID) ||
 		!actionStateSupportsObservation(proposal.State()) {
@@ -49,7 +52,7 @@ func (a *app) handleGetAdminActionObservation(w http.ResponseWriter, r *http.Req
 		return
 	}
 	status := strings.TrimSpace(deployment.Status)
-	if status != deployment.Status || !adminActionObservationStatusPattern.MatchString(status) {
+	if status != deployment.Status || !validAdminActionObservationStatus(status) {
 		writeError(w, http.StatusBadGateway, "current application observation unavailable")
 		return
 	}
@@ -63,6 +66,18 @@ func (a *app) handleGetAdminActionObservation(w http.ResponseWriter, r *http.Req
 		Status:     status,
 		ObservedAt: time.Now().UTC(),
 	})
+}
+
+func validAdminActionObservationStatus(status string) bool {
+	switch status {
+	case "created", "running", "paused", "restarting", "removing",
+		"stopped", "exited", "dead", "failed", "missing",
+		"healthy", "degraded", "unhealthy", "unavailable", "unknown",
+		"database-detached":
+		return true
+	default:
+		return false
+	}
 }
 
 func actionStateSupportsObservation(state ActionState) bool {

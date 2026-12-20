@@ -39,6 +39,13 @@ func TestAdminActionObservationIsAuthenticatedGETOnlyAndReadOnly(t *testing.T) {
 		t.Fatalf("unauthenticated status=%d upstream=%d", unauthenticated.Code, upstreamCalls.Load())
 	}
 
+	head := performAdminActionHTTPRequest(
+		handler, http.MethodHead, testAdminOrigin+actionObservationPath(created.Proposal.ID()), "", token, "",
+	)
+	if head.Code != http.StatusMethodNotAllowed || head.Header().Get("Allow") != http.MethodGet || upstreamCalls.Load() != 0 {
+		t.Fatalf("HEAD status=%d allow=%q upstream=%d", head.Code, head.Header().Get("Allow"), upstreamCalls.Load())
+	}
+
 	wrongMethod := performAdminActionHTTPRequest(
 		handler, http.MethodPost, testAdminOrigin+actionObservationPath(created.Proposal.ID()), "", token, testAdminOrigin,
 	)
@@ -47,7 +54,7 @@ func TestAdminActionObservationIsAuthenticatedGETOnlyAndReadOnly(t *testing.T) {
 	}
 
 	response := performAdminActionHTTPRequest(
-		handler, http.MethodGet, testAdminOrigin+actionObservationPath(created.Proposal.ID()), "", token, "",
+		handler, http.MethodGet, testAdminOrigin+actionObservationPath(created.Proposal.ID())+"?app=another-application", "", token, "",
 	)
 	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("GET status=%d cache=%q body=%s", response.Code, response.Header().Get("Cache-Control"), response.Body.String())
@@ -106,9 +113,55 @@ func TestAdminActionObservationNeverRelabelsUnknownOutcome(t *testing.T) {
 	}
 }
 
+func TestAdminActionObservationNeverRelabelsFailedOutcome(t *testing.T) {
+	store := newActionTestStore(t)
+	created := mustCreateRestart(t, store, ActionOriginDirectUser)
+	executing, err := store.beginRestartApplicationExecution(created.Proposal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.completeRestartApplicationFailure(
+		executing.Proposal.ID(),
+		ActionExecutionFailureUpstreamRejected,
+	); err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(reactorLabTestDeployment("myscheduler"))
+	}))
+	defer upstream.Close()
+	handler, token, restarter := newAdminActionObservationTestHandler(t, store, upstream)
+	beforeEvents := actionObservationEventCount(t, store)
+
+	response := performAdminActionHTTPRequest(
+		handler, http.MethodGet, testAdminOrigin+actionObservationPath(created.Proposal.ID()), "", token, "",
+	)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"status":"running"`) {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	stored, err := store.getActionProposal(created.Proposal.ID())
+	if err != nil || stored.Proposal.State() != ActionStateFailed ||
+		stored.ExecutionOutcome != RestartApplicationExecutionFailed ||
+		stored.FailureCategory != ActionExecutionFailureUpstreamRejected ||
+		actionObservationEventCount(t, store) != beforeEvents || len(restarter.calls()) != 0 {
+
+		t.Fatalf("failed outcome changed: record=%+v events=%d err=%v", stored, actionObservationEventCount(t, store), err)
+	}
+}
+
 func TestAdminActionObservationFailsClosedBeforeExecutionAndForInvalidIdentity(t *testing.T) {
 	store := newActionTestStore(t)
 	authorized := mustCreateRestart(t, store, ActionOriginDirectUser)
+	nonExecutable := mustCreateRestart(t, store, ActionOriginDirectUser)
+	if _, err := store.beginRestartApplicationExecution(nonExecutable.Proposal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(
+		`UPDATE action_proposals SET supports_execution = 0 WHERE action_id = ?`,
+		nonExecutable.Proposal.ID(),
+	); err != nil {
+		t.Fatal(err)
+	}
 	rollback := mustCreateRollback(t, store, ActionOriginDirectUser, "")
 	confirmedRollback, err := store.confirmAction(rollback.Proposal.ID())
 	if err != nil {
@@ -130,6 +183,7 @@ func TestAdminActionObservationFailsClosedBeforeExecutionAndForInvalidIdentity(t
 		{name: "invalid action id", path: "/api/admin/actions/action_bad/observation", want: http.StatusBadRequest},
 		{name: "unknown action", path: "/api/admin/actions/action_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/observation", want: http.StatusNotFound},
 		{name: "not dispatched", path: actionObservationPath(authorized.Proposal.ID()), want: http.StatusConflict},
+		{name: "non-executable restart", path: actionObservationPath(nonExecutable.Proposal.ID()), want: http.StatusConflict},
 		{name: "unsupported action kind", path: actionObservationPath(confirmedRollback.Proposal.ID()), want: http.StatusConflict},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -163,9 +217,12 @@ func TestAdminActionObservationDoesNotSerializeUpstreamContent(t *testing.T) {
 		name       string
 		statusCode int
 		status     string
+		rawBody    string
 	}{
 		{name: "upstream failure", statusCode: http.StatusInternalServerError, status: "running"},
 		{name: "unsafe status", statusCode: http.StatusOK, status: "<script>private-secret</script>"},
+		{name: "private token status", statusCode: http.StatusOK, status: "private_secret"},
+		{name: "malformed JSON", statusCode: http.StatusOK, rawBody: `{"private-secret":`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store := newActionTestStore(t)
@@ -175,6 +232,10 @@ func TestAdminActionObservationDoesNotSerializeUpstreamContent(t *testing.T) {
 			}
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(test.statusCode)
+				if test.rawBody != "" {
+					_, _ = w.Write([]byte(test.rawBody))
+					return
+				}
 				if test.statusCode == http.StatusOK {
 					deployment := reactorLabTestDeployment("myscheduler")
 					deployment.Status = test.status
@@ -190,6 +251,7 @@ func TestAdminActionObservationDoesNotSerializeUpstreamContent(t *testing.T) {
 				handler, http.MethodGet, testAdminOrigin+actionObservationPath(created.Proposal.ID()), "", token, "",
 			)
 			if response.Code != http.StatusBadGateway || strings.Contains(response.Body.String(), "private-secret") ||
+				strings.Contains(response.Body.String(), "private_secret") ||
 				strings.Contains(response.Body.String(), "script") || strings.Contains(response.Body.String(), "traceback") {
 
 				t.Fatalf("unsafe response status=%d body=%s", response.Code, response.Body.String())

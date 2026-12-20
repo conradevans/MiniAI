@@ -277,6 +277,8 @@ test('failed details show only closed category guidance and no terminal controls
   page.openDetails();
   await flush();
   assert.match(page.conversation.textContent, /Restart failed/);
+  assert.match(page.conversation.textContent, /Execution outcome Failed/);
+  assert.match(page.conversation.textContent, /Running · observed/);
   assert.match(page.conversation.textContent, /MiniDeploy rejected the restart request/);
   assert.match(page.conversation.textContent, /Review the target application and deployment state/);
   assert.match(page.conversation.textContent, /Category · upstream_rejected/);
