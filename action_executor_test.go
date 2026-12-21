@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type fakeMiniDeployRestarter struct {
@@ -18,6 +20,66 @@ type fakeMiniDeployRestarter struct {
 	firstEntered    chan struct{}
 	releaseFirst    chan struct{}
 	firstSignalOnce sync.Once
+}
+
+type fakeMiniDeployRollbackPlanner struct {
+	arguments RollbackDeploymentArguments
+	err       error
+}
+
+func (fake fakeMiniDeployRollbackPlanner) PlanRollback(
+	_ context.Context,
+	_ string,
+) (RollbackDeploymentArguments, error) {
+	if fake.arguments == (RollbackDeploymentArguments{}) && fake.err == nil {
+		return rollbackTestArguments(), nil
+	}
+	return fake.arguments, fake.err
+}
+
+type fakeMiniDeployRollbacker struct {
+	result DeploymentBinding
+	err    error
+}
+
+type fakeMiniDeployDeploymentObserver struct {
+	binding DeploymentBinding
+	err     error
+}
+
+func (fake fakeMiniDeployDeploymentObserver) CurrentDeployment(
+	_ context.Context,
+	_ string,
+) (DeploymentBinding, error) {
+	if fake.binding == (DeploymentBinding{}) && fake.err == nil {
+		return rollbackTestArguments().ExpectedCurrent, nil
+	}
+	return fake.binding, fake.err
+}
+
+func (fake *fakeMiniDeployRollbacker) RollbackDeployment(
+	_ context.Context,
+	_ string,
+	_ RollbackDeploymentArguments,
+) (DeploymentBinding, error) {
+	return fake.result, fake.err
+}
+
+func rollbackTestArguments() RollbackDeploymentArguments {
+	return RollbackDeploymentArguments{
+		ExpectedCurrent: DeploymentBinding{
+			IdentityVersion: DeploymentIdentityVersion,
+			Fingerprint:     "sha256:" + strings.Repeat("1", 64),
+			CommitSHA:       strings.Repeat("a", 40),
+			ActivatedAt:     actionTestTime().Add(time.Hour),
+		},
+		ExpectedPrevious: DeploymentBinding{
+			IdentityVersion: DeploymentIdentityVersion,
+			Fingerprint:     "sha256:" + strings.Repeat("2", 64),
+			CommitSHA:       strings.Repeat("b", 40),
+			ActivatedAt:     actionTestTime(),
+		},
+	}
 }
 
 func (fake *fakeMiniDeployRestarter) RestartApplication(
@@ -325,6 +387,34 @@ func TestRestartApplicationExecutorMapsSafeFailuresWithoutRetry(t *testing.T) {
 				t.Fatal("arbitrary upstream error text was persisted")
 			}
 		})
+	}
+}
+
+func TestRestartExecutionRejectsRollbackOnlyPreconditionCategory(t *testing.T) {
+	for _, operation := range []func(*chatStore, ActionID) error{
+		func(store *chatStore, id ActionID) error {
+			_, err := store.completeRestartApplicationFailure(id, ActionExecutionFailurePreconditionChanged)
+			return err
+		},
+		func(store *chatStore, id ActionID) error {
+			_, err := store.recordRestartApplicationUnknown(id, ActionExecutionFailurePreconditionChanged)
+			return err
+		},
+	} {
+		store := newActionTestStore(t)
+		created := mustCreateRestart(t, store, ActionOriginDirectUser)
+		executing, err := store.beginRestartApplicationExecution(created.Proposal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := operation(store, executing.Proposal.ID()); !errors.Is(err, errActionExecutionCompletionNotAllowed) {
+
+			t.Fatalf("restart accepted rollback-only category: %v", err)
+		}
+		loaded, err := store.getActionProposal(executing.Proposal.ID())
+		if err != nil || loaded.Proposal.State() != ActionStateExecuting || loaded.FailureCategory != "" {
+			t.Fatalf("restart record changed: %+v err=%v", loaded, err)
+		}
 	}
 }
 

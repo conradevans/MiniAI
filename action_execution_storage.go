@@ -154,7 +154,8 @@ func (s *chatStore) completeRestartApplicationFailure(
 	id ActionID,
 	category ActionExecutionFailureCategory,
 ) (storedActionProposal, error) {
-	if !actiondomain.ValidExecutionFailureCategory(category) {
+	if !actiondomain.ValidExecutionFailureCategory(category) ||
+		category == ActionExecutionFailurePreconditionChanged {
 		return storedActionProposal{}, fmt.Errorf(
 			"%w: invalid safe failure category",
 			errActionExecutionCompletionNotAllowed,
@@ -225,7 +226,8 @@ func (s *chatStore) completeRestartApplicationFailure(
 }
 
 func (s *chatStore) recordRestartApplicationUnknown(id ActionID, category ActionExecutionFailureCategory) (storedActionProposal, error) {
-	if !actiondomain.ValidExecutionFailureCategory(category) {
+	if !actiondomain.ValidExecutionFailureCategory(category) ||
+		category == ActionExecutionFailurePreconditionChanged {
 		return storedActionProposal{}, errActionExecutionCompletionNotAllowed
 	}
 	eventID, err := newActionEventID()

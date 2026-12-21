@@ -17,19 +17,23 @@ type RestartApplicationExecutor struct {
 	restarter MiniDeployRestarter
 }
 
-type RestartApplicationExecutionOutcome string
+type ActionExecutionOutcome string
+
+type RestartApplicationExecutionOutcome = ActionExecutionOutcome
 
 const (
-	RestartApplicationExecutionSucceeded      RestartApplicationExecutionOutcome = "succeeded"
+	RestartApplicationExecutionSucceeded      ActionExecutionOutcome             = "succeeded"
 	RestartApplicationExecutionFailed         RestartApplicationExecutionOutcome = "failed"
 	RestartApplicationExecutionOutcomeUnknown RestartApplicationExecutionOutcome = "outcome_unknown"
 )
 
-type RestartApplicationExecutionResult struct {
+type ActionExecutionResult struct {
 	Action          storedActionProposal
-	Outcome         RestartApplicationExecutionOutcome
+	Outcome         ActionExecutionOutcome
 	FailureCategory ActionExecutionFailureCategory
 }
+
+type RestartApplicationExecutionResult = ActionExecutionResult
 
 var (
 	errRestartApplicationExecutionNotAllowed = errors.New("restart application execution not allowed")

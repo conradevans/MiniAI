@@ -45,7 +45,8 @@ func TestAdminActionCreateUsesAuthoritativeDirectUserPolicy(t *testing.T) {
 			name: "rollback deployment", body: adminRollbackRequest,
 			kind: ActionKindRollbackDeployment, safety: ActionSafetyIrreversible,
 			state: ActionStateAwaitingConfirmation, confirmationRequired: true,
-			warningRequired: true, eventType: ActionEventProposalCreated,
+			warningRequired: true, supportsExecution: true,
+			eventType: ActionEventProposalCreated,
 		},
 		{
 			name: "deploy repository", body: adminDeployRequest,
@@ -108,8 +109,27 @@ func TestAdminActionCreateUsesAuthoritativeDirectUserPolicy(t *testing.T) {
 
 func TestAdminActionHTTPNeverInvokesMiniDeploy(t *testing.T) {
 	requests := 0
-	miniDeploy := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	miniDeploy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
+		if r.Method != http.MethodGet || r.URL.Path != "/internal/miniai/deployments/myscheduler/rollback-plan" {
+			t.Fatalf("unexpected MiniDeploy request: %s %s", r.Method, r.URL.Path)
+		}
+		arguments := rollbackTestArguments()
+		_ = json.NewEncoder(w).Encode(miniDeployRollbackPlanResponse{
+			App: "myscheduler",
+			Current: miniDeployRollbackIdentity{
+				IdentityVersion: arguments.ExpectedCurrent.IdentityVersion,
+				Fingerprint:     arguments.ExpectedCurrent.Fingerprint,
+				CommitSHA:       arguments.ExpectedCurrent.CommitSHA,
+				ActivatedAt:     arguments.ExpectedCurrent.ActivatedAt,
+			},
+			Previous: miniDeployRollbackIdentity{
+				IdentityVersion: arguments.ExpectedPrevious.IdentityVersion,
+				Fingerprint:     arguments.ExpectedPrevious.Fingerprint,
+				CommitSHA:       arguments.ExpectedPrevious.CommitSHA,
+				ActivatedAt:     arguments.ExpectedPrevious.ActivatedAt,
+			},
+		})
 	}))
 	defer miniDeploy.Close()
 	store := newActionTestStore(t)
@@ -120,7 +140,17 @@ func TestAdminActionHTTPNeverInvokesMiniDeploy(t *testing.T) {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	a.registerAdminActionRoutes(mux, newRestartApplicationExecutor(store, restartClient))
+	rollbackClient, err := newMiniDeployRollbackClient(a.minideployURL, a.client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.registerAdminActionRoutes(
+		mux,
+		newRestartApplicationExecutor(store, restartClient),
+		newRollbackDeploymentExecutor(store, rollbackClient),
+		rollbackClient,
+		rollbackClient,
+	)
 	handler := withCommonHeaders(boundary.protectAdminRoutes(mux))
 
 	restartResponse := performAdminActionHTTPRequest(
@@ -152,12 +182,12 @@ func TestAdminActionHTTPNeverInvokesMiniDeploy(t *testing.T) {
 	)
 	confirmed := decodeAdminActionHTTPResponse(t, confirmation)
 	if confirmation.Code != http.StatusOK || confirmed.State != ActionStateAuthorized ||
-		confirmed.SupportsExecution {
+		!confirmed.SupportsExecution {
 
 		t.Fatalf("confirmation status=%d action=%+v", confirmation.Code, confirmed)
 	}
-	if requests != 0 {
-		t.Fatalf("HTTP proposal/confirmation made %d MiniDeploy requests", requests)
+	if requests != 1 {
+		t.Fatalf("rollback preparation/confirmation made %d MiniDeploy requests, want one read-only plan", requests)
 	}
 }
 
@@ -445,7 +475,7 @@ func TestAdminActionRollbackRequiresExplicitWarningAcknowledgement(t *testing.T)
 		t.Fatalf("acknowledged confirmation status=%d body=%s", response.Code, response.Body.String())
 	}
 	confirmed := decodeAdminActionHTTPResponse(t, response)
-	if confirmed.State != ActionStateAuthorized || !confirmed.WarningRequired || confirmed.SupportsExecution {
+	if confirmed.State != ActionStateAuthorized || !confirmed.WarningRequired || !confirmed.SupportsExecution {
 		t.Fatalf("confirmed rollback=%+v", confirmed)
 	}
 
@@ -686,7 +716,13 @@ func newAdminActionProductionTestHandlerWithRestarter(
 	a := &app{store: store}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", a.handleHealth)
-	a.registerAdminActionRoutes(mux, newRestartApplicationExecutor(store, restarter))
+	a.registerAdminActionRoutes(
+		mux,
+		newRestartApplicationExecutor(store, restarter),
+		newRollbackDeploymentExecutor(store, &fakeMiniDeployRollbacker{}),
+		fakeMiniDeployRollbackPlanner{},
+		fakeMiniDeployDeploymentObserver{},
+	)
 	return withCommonHeaders(boundary.protectAdminRoutes(mux))
 }
 

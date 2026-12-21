@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func TestPhase4ActionCatalogIsClosedAndExecutionIsRestartOnly(t *testing.T) {
+func TestPhase4ActionCatalogIsClosedAndExecutionIsTypedOnly(t *testing.T) {
 	catalog := phase4ActionCatalog()
 	if catalogType := reflect.TypeOf(catalog); catalogType.NumField() != 0 {
 		t.Fatalf("action catalog exposes mutable fields: %v", catalogType)
@@ -25,7 +25,7 @@ func TestPhase4ActionCatalogIsClosedAndExecutionIsRestartOnly(t *testing.T) {
 		},
 		{
 			kind: ActionKindRollbackDeployment, safetyClass: ActionSafetyIrreversible,
-			targetType: ActionTargetApplication,
+			targetType: ActionTargetApplication, supportsExecution: true,
 		},
 		{
 			kind: ActionKindDeployRepository, safetyClass: ActionSafetyCompensatable,
@@ -670,7 +670,8 @@ func TestPhase4ActionLifecycleAcceptsOnlyDefinedTransitions(t *testing.T) {
 func TestPhase4ActionProposalCreationIsPureAndHasClosedExecutionPolicy(t *testing.T) {
 	catalog := phase4ActionCatalog()
 	for _, definition := range catalog.definitionsCopy() {
-		wantExecution := definition.Kind == ActionKindRestartApplication
+		wantExecution := definition.Kind == ActionKindRestartApplication ||
+			definition.Kind == ActionKindRollbackDeployment
 		if definition.SupportsExecution != wantExecution {
 			t.Fatalf("action %q execution support=%t want=%t", definition.Kind, definition.SupportsExecution, wantExecution)
 		}

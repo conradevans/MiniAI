@@ -270,7 +270,13 @@ func newAdminActionObservationTestHandler(
 	restarter := &fakeMiniDeployRestarter{}
 	a := &app{store: store, reactorURL: upstream.URL, client: upstream.Client()}
 	mux := http.NewServeMux()
-	a.registerAdminActionRoutes(mux, newRestartApplicationExecutor(store, restarter))
+	a.registerAdminActionRoutes(
+		mux,
+		newRestartApplicationExecutor(store, restarter),
+		newRollbackDeploymentExecutor(store, &fakeMiniDeployRollbacker{}),
+		fakeMiniDeployRollbackPlanner{},
+		fakeMiniDeployDeploymentObserver{},
+	)
 	return withCommonHeaders(boundary.protectAdminRoutes(mux)), token, restarter
 }
 

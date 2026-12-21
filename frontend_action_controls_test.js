@@ -33,6 +33,36 @@ function restoredAction(state = 'awaiting_confirmation', overrides = {}) {
   };
 }
 
+function deploymentBinding(marker, commit, activatedAt) {
+  return {
+    identityVersion: 'deployment_identity_v1',
+    fingerprint: 'sha256:' + marker.repeat(64),
+    commitSha: commit.repeat(40),
+    activatedAt,
+  };
+}
+
+function rollbackAction(state = 'awaiting_confirmation', overrides = {}) {
+  return {
+    action_id: actionID,
+    kind: 'rollback_deployment',
+    origin: 'direct_user',
+    safety_class: 'irreversible',
+    target: { type: 'application', id: 'myscheduler' },
+    arguments: {
+      expectedCurrent: deploymentBinding('1', 'a', '2026-12-20T12:00:00Z'),
+      expectedPrevious: deploymentBinding('2', 'b', '2026-12-19T12:00:00Z'),
+    },
+    state,
+    confirmation_required: true,
+    warning_required: true,
+    supports_execution: true,
+    created_at: '2026-12-20T13:00:00Z',
+    updated_at: '2026-12-20T13:00:00Z',
+    ...overrides,
+  };
+}
+
 test('SSE done consumes only the supported assistant restart shape', () => {
   const rendered = [];
   assert.equal(controls.consumeDoneAction(
@@ -328,4 +358,120 @@ test('a running observation cannot relabel a failed execution outcome', () => {
   assert.equal(action.execution_outcome, 'failed');
   assert.equal(controls.presentationFor(action).label, 'Restart failed');
   assert.deepEqual(controls.controlsFor(action), []);
+});
+
+test('rollback creation accepts only an application ID and warning acknowledgement is separate from Execute', () => {
+  assert.deepEqual(controls.createRollbackRequest('myscheduler'), {
+    method: 'POST',
+    path: '/api/admin/actions',
+    body: '{"kind":"rollback_deployment","target":{"type":"application","id":"myscheduler"},"arguments":{}}',
+  });
+  for (const invalid of ['', 'MyScheduler', '../secret', '<script>']) {
+    assert.equal(controls.createRollbackRequest(invalid), null);
+  }
+
+  const awaiting = controls.restoredAction(rollbackAction());
+  assert.ok(awaiting);
+  assert.deepEqual(controls.controlsFor(awaiting), ['confirm', 'dismiss']);
+  assert.equal(controls.requestFor('confirm', awaiting), null);
+  assert.deepEqual(controls.requestFor('confirm', awaiting, true), {
+    method: 'POST',
+    path: '/api/admin/actions/' + actionID + '/confirm',
+    body: '{"confirm":true,"acknowledge_warning":true}',
+  });
+  assert.doesNotMatch(controls.requestFor('confirm', awaiting, true).path, /execute/);
+
+  const authorized = controls.restoredAction(rollbackAction('authorized', {
+    updated_at: '2026-12-20T13:01:00Z',
+  }));
+  assert.deepEqual(controls.controlsFor(authorized), ['execute']);
+  assert.equal(controls.presentationFor(authorized).label, 'Rollback authorized');
+  assert.match(controls.presentationFor(authorized).status, /has not run/);
+  assert.deepEqual(controls.requestFor('execute', authorized), {
+    method: 'POST', path: '/api/admin/actions/' + actionID + '/execute', body: '',
+  });
+  assert.equal(controls.requestFor('retry', authorized), null);
+});
+
+test('rollback restoration validates exact safe provenance and rejects script-shaped identity data', () => {
+  const action = controls.restoredAction(rollbackAction());
+  const details = controls.detailsFor(action);
+  assert.equal(details.action_type, 'Rollback deployment');
+  assert.equal(details.safety_class, 'Irreversible');
+  assert.equal(details.intended_current_commit, 'a'.repeat(40));
+  assert.equal(details.intended_previous_commit, 'b'.repeat(40));
+  assert.doesNotMatch(JSON.stringify(details), /fingerprint/);
+
+  for (const mutate of [
+    (value) => { value.origin = 'assistant_suggested'; },
+    (value) => { value.warning_required = false; },
+    (value) => { value.arguments.expectedCurrent.fingerprint = 'sha256:bad'; },
+    (value) => { value.arguments.expectedPrevious.commitSha = '<script>secret</script>'; },
+    (value) => { value.arguments.expectedPrevious.activatedAt = '2026-02-30T00:00:00Z'; },
+    (value) => { value.arguments.expectedCurrent.privateSecret = 'DATABASE_URL=private'; },
+    (value) => { value.arguments.override = 'private'; },
+    (value) => { value.history_id = historyID; },
+  ]) {
+    const malformed = JSON.parse(JSON.stringify(rollbackAction()));
+    mutate(malformed);
+    assert.equal(controls.restoredAction(malformed), null);
+  }
+});
+
+test('rollback durable timeline distinguishes reservation, dispatch, stale rejection and unknown outcome', () => {
+  const base = [
+    { event_id: eventID(0), event_type: 'proposal_created', from_state: null, to_state: 'awaiting_confirmation', ordinal: 0, timestamp: '2026-12-20T13:00:00Z' },
+    { event_id: eventID(1), event_type: 'confirmation_granted', from_state: 'awaiting_confirmation', to_state: 'authorized', ordinal: 1, timestamp: '2026-12-20T13:01:00Z' },
+    { event_id: eventID(2), event_type: 'execution_dispatch_reserved', from_state: 'authorized', to_state: 'executing', ordinal: 2, timestamp: '2026-12-20T13:02:00Z' },
+  ];
+  const stale = [...base, {
+    event_id: eventID(3), event_type: 'execution_precondition_failed',
+    from_state: 'executing', to_state: 'failed', ordinal: 3,
+    timestamp: '2026-12-20T13:02:01Z', failure_category: 'precondition_changed',
+  }];
+  const staleTimeline = controls.timelineFrom(
+    { action_id: actionID, events: stale }, actionID, 'failed', 'rollback_deployment',
+  );
+  assert.deepEqual(staleTimeline.map((event) => event.label), [
+    'Rollback requested', 'Confirmation granted', 'Rollback dispatch reserved',
+    'Rollback blocked — deployment changed',
+  ]);
+  assert.doesNotMatch(staleTimeline.map((event) => event.label).join(' '), /dispatched$/);
+
+  const unknown = [...base,
+    { event_id: eventID(3), event_type: 'execution_started', from_state: 'executing', to_state: 'executing', ordinal: 3, timestamp: '2026-12-20T13:02:01Z' },
+    { event_id: eventID(4), event_type: 'execution_outcome_unknown', from_state: 'executing', to_state: 'executing', ordinal: 4, timestamp: '2026-12-20T13:03:00Z', failure_category: 'timeout' },
+  ];
+  const unknownTimeline = controls.timelineFrom(
+    { action_id: actionID, events: unknown }, actionID, 'executing', 'rollback_deployment',
+  );
+  assert.equal(unknownTimeline.at(-1).label, 'Rollback outcome unknown');
+  assert.equal(controls.requestFor('retry', actionID), null);
+});
+
+test('stale rollback failure has no execution start and current deployment observation cannot rewrite it', () => {
+  const stale = controls.restoredAction(rollbackAction('failed', {
+    execution_outcome: 'failed', failure_category: 'precondition_changed',
+    outcome_recorded_at: '2026-12-20T13:02:01Z', updated_at: '2026-12-20T13:02:01Z',
+  }));
+  assert.ok(stale);
+  assert.equal(stale.execution_started_at, undefined);
+  assert.equal(controls.presentationFor(stale).label, 'Rollback failed');
+  assert.match(controls.failureFor(stale).guidance, /Create a new rollback action/);
+  assert.deepEqual(controls.controlsFor(stale), []);
+
+  const observation = controls.observationFrom({
+    action_id: actionID,
+    target: { type: 'application', id: 'myscheduler' },
+    deployment: deploymentBinding('3', 'b', '2026-12-20T13:02:00Z'),
+    observed_at: '2026-12-20T13:04:00Z',
+  }, stale);
+  assert.equal(observation.deployment.commitSha, 'b'.repeat(40));
+  assert.equal(stale.execution_outcome, 'failed');
+  assert.equal(controls.requestFor('retry', actionID), null);
+  assert.equal(controls.observationFrom({
+    action_id: actionID, target: stale.target,
+    deployment: { ...deploymentBinding('3', 'b', '2026-12-20T13:02:00Z'), privateSecret: 'token' },
+    observed_at: '2026-12-20T13:04:00Z',
+  }, stale), null);
 });

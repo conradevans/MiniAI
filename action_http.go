@@ -75,15 +75,18 @@ type adminHistoryActionsResponse struct {
 func (a *app) registerAdminActionRoutes(
 	mux *http.ServeMux,
 	restartExecutor RestartApplicationExecutor,
+	rollbackExecutor RollbackDeploymentExecutor,
+	rollbackPlanner MiniDeployRollbackPlanner,
+	deploymentObserver MiniDeployDeploymentObserver,
 ) {
-	mux.HandleFunc("POST /api/admin/actions", a.handleCreateAdminAction)
+	mux.HandleFunc("POST /api/admin/actions", a.handleCreateAdminAction(rollbackPlanner))
 	mux.HandleFunc("GET /api/admin/actions", a.handleGetAdminHistoryActions)
 	mux.HandleFunc("GET /api/admin/actions/{action_id}", a.handleGetAdminAction)
 	mux.HandleFunc("GET /api/admin/actions/{action_id}/events", a.handleGetAdminActionEvents)
-	mux.HandleFunc("GET /api/admin/actions/{action_id}/observation", a.handleGetAdminActionObservation)
+	mux.HandleFunc("GET /api/admin/actions/{action_id}/observation", a.handleGetAdminActionObservation(deploymentObserver))
 	mux.HandleFunc("POST /api/admin/actions/{action_id}/confirm", a.handleConfirmAdminAction)
 	mux.HandleFunc("POST /api/admin/actions/{action_id}/cancel", a.handleCancelAdminAction)
-	mux.HandleFunc("POST /api/admin/actions/{action_id}/execute", a.handleExecuteAdminRestart(restartExecutor))
+	mux.HandleFunc("POST /api/admin/actions/{action_id}/execute", a.handleExecuteAdminAction(restartExecutor, rollbackExecutor))
 }
 
 func (a *app) handleGetAdminHistoryActions(w http.ResponseWriter, r *http.Request) {
@@ -128,39 +131,64 @@ func (a *app) handleGetAdminHistoryActions(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, response)
 }
 
-func (a *app) handleCreateAdminAction(w http.ResponseWriter, r *http.Request) {
-	var request adminActionCreateRequest
-	if err := decodeStrictAdminActionJSON(w, r, &request, adminActionRequestMaxBytes); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid action request")
-		return
-	}
-
-	arguments, err := decodeAdminActionArguments(request.Kind, request.Arguments)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid action request")
-		return
-	}
-	record, err := a.store.createActionProposal(actionProposalCreateInput{
-		Kind:      request.Kind,
-		Origin:    ActionOriginDirectUser,
-		Target:    request.Target,
-		Arguments: arguments,
-	})
-	if err != nil {
-		if invalidAdminActionCreateInput(err) {
+func (a *app) handleCreateAdminAction(rollbackPlanner MiniDeployRollbackPlanner) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var request adminActionCreateRequest
+		if err := decodeStrictAdminActionJSON(w, r, &request, adminActionRequestMaxBytes); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid action request")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not create action")
-		return
-	}
 
-	response, err := newAdminActionResponse(record)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not read action")
-		return
+		arguments, err := decodeAdminActionArguments(request.Kind, request.Arguments)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid action request")
+			return
+		}
+		if request.Kind == ActionKindRollbackDeployment {
+			if request.Target.Type != ActionTargetApplication ||
+				!validActionApplicationTargetID(request.Target.ID) || rollbackPlanner == nil {
+
+				writeError(w, http.StatusBadRequest, "invalid action request")
+				return
+			}
+			arguments, err = rollbackPlanner.PlanRollback(r.Context(), request.Target.ID)
+			if err != nil {
+				var unavailable miniDeployRollbackPlanFailure
+				if errors.As(err, &unavailable) && unavailable.knownUnavailable {
+					writeError(w, http.StatusConflict, "rollback action is not currently available")
+					return
+				}
+				writeError(w, http.StatusBadGateway, "could not prepare rollback action")
+				return
+			}
+			rollbackArguments, ok := arguments.(RollbackDeploymentArguments)
+			if !ok || !validRollbackDeploymentArguments(rollbackArguments) {
+				writeError(w, http.StatusBadGateway, "could not prepare rollback action")
+				return
+			}
+		}
+		record, err := a.store.createActionProposal(actionProposalCreateInput{
+			Kind:      request.Kind,
+			Origin:    ActionOriginDirectUser,
+			Target:    request.Target,
+			Arguments: arguments,
+		})
+		if err != nil {
+			if invalidAdminActionCreateInput(err) {
+				writeError(w, http.StatusBadRequest, "invalid action request")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "could not create action")
+			return
+		}
+
+		response, err := newAdminActionResponse(record)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not read action")
+			return
+		}
+		writeJSON(w, http.StatusCreated, response)
 	}
-	writeJSON(w, http.StatusCreated, response)
 }
 
 func (a *app) handleGetAdminAction(w http.ResponseWriter, r *http.Request) {
@@ -260,8 +288,9 @@ func (a *app) handleCancelAdminAction(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
-func (a *app) handleExecuteAdminRestart(
+func (a *app) handleExecuteAdminAction(
 	executor RestartApplicationExecutor,
+	rollbackExecutor RollbackDeploymentExecutor,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := ActionID(r.PathValue("action_id"))
@@ -285,7 +314,17 @@ func (a *app) handleExecuteAdminRestart(
 			writeAdminActionLoadError(w, err)
 			return
 		}
-		result, executionErr := executor.Execute(r.Context(), record.Proposal)
+		var result ActionExecutionResult
+		var executionErr error
+		switch record.Proposal.Kind() {
+		case ActionKindRestartApplication:
+			result, executionErr = executor.Execute(r.Context(), record.Proposal)
+		case ActionKindRollbackDeployment:
+			result, executionErr = rollbackExecutor.Execute(r.Context(), record.Proposal)
+		default:
+			writeError(w, http.StatusConflict, "action cannot be executed in its current state")
+			return
+		}
 		switch result.Outcome {
 		case RestartApplicationExecutionSucceeded:
 			if executionErr != nil {
@@ -294,15 +333,22 @@ func (a *app) handleExecuteAdminRestart(
 			}
 			writeAdminActionExecutionResponse(w, http.StatusOK, result)
 		case RestartApplicationExecutionFailed:
-			if !errors.Is(executionErr, errRestartApplicationExecutionFailed) {
+			if !errors.Is(executionErr, errRestartApplicationExecutionFailed) &&
+				!errors.Is(executionErr, errRollbackDeploymentExecutionFailed) {
+
 				writeError(w, http.StatusInternalServerError, "could not record action execution")
 				return
 			}
-			writeAdminActionExecutionResponse(w, http.StatusBadGateway, result)
+			status := http.StatusBadGateway
+			if result.FailureCategory == ActionExecutionFailurePreconditionChanged {
+				status = http.StatusConflict
+			}
+			writeAdminActionExecutionResponse(w, status, result)
 		case RestartApplicationExecutionOutcomeUnknown:
 			writeAdminActionExecutionResponse(w, http.StatusAccepted, result)
 		default:
-			if errors.Is(executionErr, errRestartApplicationExecutionNotAllowed) {
+			if errors.Is(executionErr, errRestartApplicationExecutionNotAllowed) ||
+				errors.Is(executionErr, errRollbackDeploymentExecutionNotAllowed) {
 				writeError(w, http.StatusConflict, "action cannot be executed in its current state")
 				return
 			}
@@ -314,7 +360,7 @@ func (a *app) handleExecuteAdminRestart(
 func writeAdminActionExecutionResponse(
 	w http.ResponseWriter,
 	status int,
-	result RestartApplicationExecutionResult,
+	result ActionExecutionResult,
 ) {
 	response, err := newAdminActionResponse(result.Action)
 	if err != nil {
@@ -353,7 +399,7 @@ func decodeAdminActionArguments(
 	case ActionKindRestartApplication:
 		destination = &RestartApplicationArguments{}
 	case ActionKindRollbackDeployment:
-		destination = &RollbackDeploymentArguments{}
+		destination = &struct{}{}
 	case ActionKindDeployRepository:
 		destination = &DeployRepositoryArguments{}
 	default:
@@ -373,6 +419,8 @@ func decodeAdminActionArguments(
 		return *arguments, nil
 	case *RollbackDeploymentArguments:
 		return *arguments, nil
+	case *struct{}:
+		return RollbackDeploymentArguments{}, nil
 	case *DeployRepositoryArguments:
 		return *arguments, nil
 	default:

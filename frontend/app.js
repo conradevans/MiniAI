@@ -19,6 +19,7 @@
 
   const actionControls = window.MiniAIActionControls || null;
   const actionCardStates = new WeakMap();
+  const standaloneRollbackStorageKey = 'miniai.rollback_action_id.v1';
 
   const $ = (id) => document.getElementById(id);
   const els = {
@@ -27,6 +28,7 @@
     refreshChats: $('refreshChats'), runtimePill: $('runtimePill'), runtimeDot: $('runtimeDot'), runtimeLabel: $('runtimeLabel'),
     runtimeSub: $('runtimeSub'), modelHint: $('modelHint'), activityLine: $('activityLine'), activityText: $('activityText'),
     elapsed: $('elapsed'), toast: $('toast'), sidebar: $('sidebar'), openSidebar: $('openSidebar'), closeSidebar: $('closeSidebar'),
+    rollbackAction: $('rollbackActionButton'),
   };
 
   async function api(path, options = {}) {
@@ -197,6 +199,7 @@
         await loadChats();
       } catch (err) { showToast(err.message); }
     }
+    await hydrateStandaloneRollbackAction();
     closeMobileSidebar();
   }
 
@@ -208,6 +211,7 @@
       els.chatTitle.textContent = detail.chat?.title || 'Chat';
       renderChatList();
       renderConversation(detail.messages || []);
+      await hydrateStandaloneRollbackAction();
       closeMobileSidebar();
     } catch (err) { showToast(err.message); }
   }
@@ -739,7 +743,9 @@
       && Date.parse(action.updated_at) < Date.parse(previous.action.updated_at)) return card;
     const safeReason = typeof reason === 'string' && reason.trim()
       ? reason.trim()
-      : (previous?.reason || 'MiniAI recommended this restart during the investigation.');
+      : (previous?.reason || (action.kind === 'rollback_deployment'
+        ? 'Direct rollback request bound to the exact deployment transition shown below.'
+        : 'MiniAI recommended this restart during the investigation.'));
     actionCardStates.set(card, {
       action,
       reason: safeReason,
@@ -755,6 +761,8 @@
       observation: previous?.action.updated_at === action.updated_at ? previous?.observation || null : null,
       observationLoading: false,
       observationError: '',
+      warningAcknowledged: previous?.action.updated_at === action.updated_at
+        && previous?.warningAcknowledged || false,
     });
     renderActionCard(card);
     return card;
@@ -770,7 +778,9 @@
     card.replaceChildren();
 
     card.appendChild(makeElement('div', 'action-card-label', presentation.label));
-    card.appendChild(makeElement('h3', 'action-card-title', 'Restart ' + action.target.id));
+    const rollback = action.kind === 'rollback_deployment';
+    card.appendChild(makeElement('h3', 'action-card-title',
+      (rollback ? 'Rollback deployment · ' : 'Restart ') + action.target.id));
     if (cardState.reason) {
       card.appendChild(makeElement('p', 'action-card-reason', cardState.reason));
     }
@@ -778,7 +788,25 @@
       card.appendChild(makeElement('p', 'action-card-status', presentation.status));
     }
     if (action.state === 'awaiting_confirmation') {
-      card.appendChild(makeElement('div', 'action-card-meta', 'Confirmation required · Recoverable'));
+      card.appendChild(makeElement('div', 'action-card-meta', rollback
+        ? 'Confirmation required · Irreversible'
+        : 'Confirmation required · Recoverable'));
+      if (rollback) {
+        const warning = makeElement('section', 'action-card-warning');
+        warning.appendChild(makeElement('strong', '', 'Irreversible rollback warning'));
+        warning.appendChild(makeElement('p', '', 'This changes the active application to the exact previous deployment authorized by this action. Database or schema changes may not be automatically reversed.'));
+        if (cardState.warningAcknowledged) {
+          warning.appendChild(makeElement('div', 'action-warning-acknowledged', 'Warning acknowledged. Confirm authorizes only; it does not execute rollback.'));
+        } else {
+          warning.appendChild(actionButton('Acknowledge warning', 'action-card-secondary', cardState.pending, () => {
+            const latest = actionCardStates.get(card);
+            if (!latest || latest.action.state !== 'awaiting_confirmation') return;
+            latest.warningAcknowledged = true;
+            renderActionCard(card);
+          }));
+        }
+        card.appendChild(warning);
+      }
     }
     if (cardState.notice) {
       const notice = makeElement('div', 'action-card-notice', cardState.notice);
@@ -793,11 +821,12 @@
       const actions = makeElement('div', 'action-card-actions');
       for (const control of controls) {
         if (control === 'confirm') {
-          actions.appendChild(actionButton('Confirm restart', 'action-card-primary', cardState.pending, () => confirmAction(card)));
+          actions.appendChild(actionButton(rollback ? 'Confirm rollback' : 'Confirm restart', 'action-card-primary',
+            cardState.pending || (rollback && !cardState.warningAcknowledged), () => confirmAction(card)));
         } else if (control === 'dismiss') {
           actions.appendChild(actionButton('Dismiss', 'action-card-secondary', cardState.pending, () => dismissAction(card)));
         } else if (control === 'execute') {
-          actions.appendChild(actionButton('Execute restart', 'action-card-primary', cardState.pending, () => executeAction(card)));
+          actions.appendChild(actionButton(rollback ? 'Execute rollback' : 'Execute restart', 'action-card-primary', cardState.pending, () => executeAction(card)));
         } else if (control === 'refresh') {
           actions.appendChild(actionButton('Refresh action record', 'action-card-secondary', cardState.pending, () => refreshActionCard(card)));
         }
@@ -846,6 +875,10 @@
     appendActionDetail(facts, 'Safety', details.safety_class);
     appendActionDetail(facts, 'Lifecycle', details.lifecycle);
     appendActionDetail(facts, 'Execution outcome', details.outcome);
+    if (details.intended_current_commit) appendActionDetail(facts, 'Intended current deployment', details.intended_current_commit);
+    if (details.intended_previous_commit) appendActionDetail(facts, 'Intended rollback target', details.intended_previous_commit);
+    if (details.intended_current_activated_at) appendActionDetail(facts, 'Intended current activated', formatActionTimestamp(details.intended_current_activated_at));
+    if (details.intended_previous_activated_at) appendActionDetail(facts, 'Rollback target activated', formatActionTimestamp(details.intended_previous_activated_at));
     appendActionDetail(facts, 'Created', formatActionTimestamp(details.created_at));
     appendActionDetail(facts, 'Last updated', formatActionTimestamp(details.updated_at));
     if (details.execution_started_at) appendActionDetail(facts, 'Execution started', formatActionTimestamp(details.execution_started_at));
@@ -867,8 +900,9 @@
     if (action.state === 'executing') {
       const unknown = makeElement('section', 'action-details-section action-details-unknown');
       unknown.appendChild(makeElement('h4', 'action-details-heading', 'Outcome remains unknown'));
-      unknown.appendChild(makeElement('p', '', 'MiniAI cannot confirm whether the restart completed. This action will not automatically execute again.'));
-      unknown.appendChild(makeElement('p', '', 'Refreshing reads durable state only and does not resend the restart. A current application observation is not proof of this action’s outcome.'));
+      const operation = action.kind === 'rollback_deployment' ? 'rollback' : 'restart';
+      unknown.appendChild(makeElement('p', '', `MiniAI cannot confirm whether the ${operation} completed. This action will not automatically execute again.`));
+      unknown.appendChild(makeElement('p', '', `Refreshing reads durable state only and does not resend the ${operation}. A current application observation is not proof of this action’s outcome.`));
       content.appendChild(unknown);
     }
 
@@ -878,9 +912,15 @@
       if (cardState.observationLoading) {
         observation.appendChild(makeElement('p', 'action-details-loading', 'Reading current application state…'));
       } else if (cardState.observation) {
-        const current = actionControls.friendlyObservationStatus(cardState.observation.status);
-        observation.appendChild(makeElement('p', 'action-observation-value', current + ' · observed ' + formatActionTimestamp(cardState.observation.observed_at)));
-        observation.appendChild(makeElement('p', 'action-observation-note', 'This read-only observation does not establish whether this restart caused the current state.'));
+        if (action.kind === 'rollback_deployment') {
+          observation.appendChild(makeElement('p', 'action-observation-value',
+            cardState.observation.deployment.commitSha + ' · observed ' + formatActionTimestamp(cardState.observation.observed_at)));
+          observation.appendChild(makeElement('p', 'action-observation-note', 'This read-only deployment identity does not establish whether this rollback caused the current state.'));
+        } else {
+          const current = actionControls.friendlyObservationStatus(cardState.observation.status);
+          observation.appendChild(makeElement('p', 'action-observation-value', current + ' · observed ' + formatActionTimestamp(cardState.observation.observed_at)));
+          observation.appendChild(makeElement('p', 'action-observation-note', 'This read-only observation does not establish whether this restart caused the current state.'));
+        }
       } else if (cardState.observationError) {
         observation.appendChild(makeElement('p', 'action-details-safe-error', cardState.observationError));
       } else {
@@ -962,7 +1002,7 @@
     if (!actionCardStillCurrent(card, cardState, revision)) return;
 
     if (timelineResult.status === 'fulfilled') {
-      cardState.timeline = actionControls.timelineFrom(timelineResult.value, action.action_id, action.state);
+      cardState.timeline = actionControls.timelineFrom(timelineResult.value, action.action_id, action.state, action.kind);
       if (!cardState.timeline) cardState.detailsError = 'Durable timeline could not be safely validated.';
     } else {
       cardState.detailsError = timelineResult.reason?.status === 401 || timelineResult.reason?.status === 403
@@ -1019,9 +1059,11 @@
   }
 
   function confirmAction(card) {
-    const action = actionCardStates.get(card)?.action;
-    const request = actionControls?.requestFor('confirm', action?.action_id);
-    if (request) submitActionMutation(card, request, 'Confirming restart…');
+    const cardState = actionCardStates.get(card);
+    const action = cardState?.action;
+    const request = actionControls?.requestFor('confirm', action, cardState?.warningAcknowledged);
+    if (request) submitActionMutation(card, request,
+      action.kind === 'rollback_deployment' ? 'Authorizing rollback…' : 'Confirming restart…');
   }
 
   function dismissAction(card) {
@@ -1032,8 +1074,9 @@
 
   function executeAction(card) {
     const action = actionCardStates.get(card)?.action;
-    const request = actionControls?.requestFor('execute', action?.action_id);
-    if (request) submitActionMutation(card, request, 'Executing authorized restart…');
+    const request = actionControls?.requestFor('execute', action);
+    if (request) submitActionMutation(card, request, action.kind === 'rollback_deployment'
+      ? 'Executing authorized rollback…' : 'Executing authorized restart…');
   }
 
   async function submitActionMutation(card, request, pendingMessage) {
@@ -1085,7 +1128,7 @@
     renderActionCard(card);
     const refreshed = await reconcileActionCard(card, cardState, revision);
     if (actionCardStillCurrent(card, cardState, revision)) {
-      if (refreshed) cardState.notice = 'Durable action record refreshed. No restart was resent.';
+      if (refreshed) cardState.notice = `Durable action record refreshed. No ${cardState.action.kind === 'rollback_deployment' ? 'rollback' : 'restart'} was resent.`;
       cardState.pending = false;
       renderActionCard(card);
     }
@@ -1127,6 +1170,63 @@
       cardState.observationError = '';
     }
     return true;
+  }
+
+  function standaloneRollbackOwner() {
+    let owner = els.conversation.querySelector('.standalone-rollback-action');
+    if (!owner) {
+      owner = document.createElement('div');
+      owner.className = 'message assistant standalone-rollback-action';
+      els.conversation.appendChild(owner);
+    }
+    return owner;
+  }
+
+  function rememberStandaloneRollback(actionID) {
+    try { window.localStorage?.setItem(standaloneRollbackStorageKey, actionID); } catch {}
+  }
+
+  function rememberedStandaloneRollback() {
+    try { return window.localStorage?.getItem(standaloneRollbackStorageKey) || ''; } catch { return ''; }
+  }
+
+  async function hydrateStandaloneRollbackAction() {
+    const actionID = rememberedStandaloneRollback();
+    const request = actionControls?.requestFor('refresh', actionID);
+    if (!request) return;
+    try {
+      const value = await adminActionFetch(request);
+      const action = actionControls.restoredAction(value);
+      if (!action || action.kind !== 'rollback_deployment') return;
+      els.emptyState.hidden = true;
+      upsertActionCard(standaloneRollbackOwner(), action);
+    } catch (error) {
+      if (error.status !== 401 && error.status !== 403 && error.status !== 404) {
+        showToast('Saved rollback action could not be refreshed.');
+      }
+    }
+  }
+
+  async function createStandaloneRollbackAction() {
+    const applicationID = String(window.prompt?.('Application ID to roll back:') || '').trim();
+    const request = actionControls?.createRollbackRequest(applicationID);
+    if (!request) {
+      if (applicationID) showToast('Enter a valid application ID.');
+      return;
+    }
+    try {
+      const value = await adminActionFetch(request);
+      const action = actionControls.restoredAction(value);
+      if (!action || action.kind !== 'rollback_deployment') throw new Error('Invalid rollback action response.');
+      rememberStandaloneRollback(action.action_id);
+      els.emptyState.hidden = true;
+      upsertActionCard(standaloneRollbackOwner(), action);
+      scrollBottom();
+    } catch (error) {
+      showToast(error.status === 401 || error.status === 403
+        ? 'Administrator access is required to create a rollback action.'
+        : (error.message || 'Rollback action could not be prepared.'));
+    }
   }
 
   function actionCardStillCurrent(card, cardState, revision) {
@@ -1438,6 +1538,7 @@
   els.refreshChats.addEventListener('click', loadChats);
   els.openSidebar?.addEventListener('click', () => els.sidebar.classList.add('open'));
   els.closeSidebar?.addEventListener('click', closeMobileSidebar);
+  els.rollbackAction?.addEventListener('click', createStandaloneRollbackAction);
   document.querySelectorAll('[data-prompt]').forEach((button) => button.addEventListener('click', () => sendMessage(button.dataset.prompt)));
 
   window.addEventListener('pagehide', () => { closeSession(); });

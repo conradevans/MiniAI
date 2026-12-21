@@ -272,7 +272,14 @@ func TestActionPersistenceRejectsTamperedRecords(t *testing.T) {
 		{
 			name: "tampered execution support",
 			create: func(t *testing.T, store *chatStore) storedActionProposal {
-				return mustCreateRollback(t, store, ActionOriginDirectUser, "")
+				return mustCreateAction(t, store, actionProposalCreateInput{
+					Kind: ActionKindDeployRepository, Origin: ActionOriginDirectUser,
+					Target: ActionTarget{Type: ActionTargetRepository, ID: "owner/repository"},
+					Arguments: DeployRepositoryArguments{
+						Provider: RepositoryProviderGitHub, ContainerPort: 8080, HealthPath: "/health",
+					},
+					CreatedAt: actionTestTime(),
+				})
 			},
 			mutate: func(t *testing.T, store *chatStore, id ActionID) {
 				execActionTestSQL(t, store, `UPDATE action_proposals SET supports_execution = 1 WHERE action_id = ?`, id)
@@ -318,6 +325,7 @@ func TestActionPersistenceRejectsOtherActionExecutionStates(t *testing.T) {
 	tests := []struct {
 		name   string
 		create func(*testing.T, *chatStore) storedActionProposal
+		want   error
 	}{
 		{
 			name: "rollback",
@@ -329,6 +337,7 @@ func TestActionPersistenceRejectsOtherActionExecutionStates(t *testing.T) {
 				}
 				return authorized
 			},
+			want: actiondomain.ErrActionAuditMismatch,
 		},
 		{
 			name: "deploy",
@@ -349,6 +358,7 @@ func TestActionPersistenceRejectsOtherActionExecutionStates(t *testing.T) {
 				}
 				return authorized
 			},
+			want: actiondomain.ErrActionExecutionUnsupported,
 		},
 	}
 	for _, test := range tests {
@@ -364,8 +374,7 @@ func TestActionPersistenceRejectsOtherActionExecutionStates(t *testing.T) {
 					state, created.Proposal.ID(),
 				)
 				_, err := store.getActionProposal(created.Proposal.ID())
-				if !errors.Is(err, errInvalidPersistedAction) ||
-					!errors.Is(err, actiondomain.ErrActionExecutionUnsupported) {
+				if !errors.Is(err, errInvalidPersistedAction) || !errors.Is(err, test.want) {
 
 					t.Fatalf("state %q should fail closed, got %v", state, err)
 				}

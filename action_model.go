@@ -41,6 +41,7 @@ const (
 	ActionExecutionFailureTimeout             = actiondomain.ExecutionFailureTimeout
 	ActionExecutionFailureInvalidResponse     = actiondomain.ExecutionFailureInvalidResponse
 	ActionExecutionFailureInternalError       = actiondomain.ExecutionFailureInternalError
+	ActionExecutionFailurePreconditionChanged = actiondomain.ExecutionFailurePreconditionChanged
 )
 
 type RepositoryProvider = actiondomain.RepositoryProvider
@@ -52,6 +53,10 @@ type ActionArguments = actiondomain.ActionArguments
 type RestartApplicationArguments = actiondomain.RestartApplicationArguments
 
 type RollbackDeploymentArguments = actiondomain.RollbackDeploymentArguments
+
+type DeploymentBinding = actiondomain.DeploymentBinding
+
+const DeploymentIdentityVersion = actiondomain.DeploymentIdentityVersion
 
 type DeployRepositoryArguments = actiondomain.DeployRepositoryArguments
 
@@ -78,6 +83,10 @@ var (
 
 func phase4ActionCatalog() actionCatalog {
 	return actionCatalog{}
+}
+
+func validRollbackDeploymentArguments(arguments RollbackDeploymentArguments) bool {
+	return actiondomain.ValidRollbackDeploymentArguments(arguments)
 }
 
 func (actionCatalog) definitionsCopy() []ActionDefinition {

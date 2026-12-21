@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestActionSchemaV4PreservesV3FixturesAndAuditBytes(t *testing.T) {
+func TestActionSchemaV5PreservesV3FixturesAndAuditBytes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "production-v3.db")
 	store, err := openChatStore(path)
 	if err != nil {
@@ -111,7 +111,7 @@ func TestActionSchemaV4PreservesV3FixturesAndAuditBytes(t *testing.T) {
 		t.Fatal("migration altered existing proposal/event/History bytes")
 	}
 	var version int
-	if err := reopened.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 4 {
+	if err := reopened.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 5 {
 		t.Fatalf("version %d: %v", version, err)
 	}
 	for _, id := range append(ids, interrupted.Proposal.ID(), failed.Proposal.ID(), legacy.Proposal.ID()) {

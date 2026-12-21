@@ -18,14 +18,16 @@ const actionArgumentsMaxBytes = 4096
 type ActionEventType = actiondomain.RestorationEventType
 
 const (
-	ActionEventProposalCreated            = actiondomain.RestorationEventProposalCreated
-	ActionEventPolicyAuthorizedOnCreation = actiondomain.RestorationEventPolicyAuthorizedOnCreation
-	ActionEventConfirmationGranted        = actiondomain.RestorationEventConfirmationGranted
-	ActionEventCancelled                  = actiondomain.RestorationEventCancelled
-	ActionEventExecutionStarted           = actiondomain.RestorationEventExecutionStarted
-	ActionEventExecutionSucceeded         = actiondomain.RestorationEventExecutionSucceeded
-	ActionEventExecutionFailed            = actiondomain.RestorationEventExecutionFailed
-	ActionEventExecutionOutcomeUnknown    = actiondomain.RestorationEventExecutionOutcomeUnknown
+	ActionEventProposalCreated             = actiondomain.RestorationEventProposalCreated
+	ActionEventPolicyAuthorizedOnCreation  = actiondomain.RestorationEventPolicyAuthorizedOnCreation
+	ActionEventConfirmationGranted         = actiondomain.RestorationEventConfirmationGranted
+	ActionEventCancelled                   = actiondomain.RestorationEventCancelled
+	ActionEventExecutionDispatchReserved   = actiondomain.RestorationEventExecutionDispatchReserved
+	ActionEventExecutionPreconditionFailed = actiondomain.RestorationEventExecutionPreconditionFailed
+	ActionEventExecutionStarted            = actiondomain.RestorationEventExecutionStarted
+	ActionEventExecutionSucceeded          = actiondomain.RestorationEventExecutionSucceeded
+	ActionEventExecutionFailed             = actiondomain.RestorationEventExecutionFailed
+	ActionEventExecutionOutcomeUnknown     = actiondomain.RestorationEventExecutionOutcomeUnknown
 )
 
 type actionProposalCreateInput struct {
@@ -585,6 +587,10 @@ func loadActionProposal(
 	for _, event := range events {
 		at := event.CreatedAt
 		switch event.Type {
+		case ActionEventExecutionDispatchReserved:
+			// The durable reservation prevents a second dispatch. It does not
+			// claim that MiniDeploy accepted or began the rollback mutation.
+			record.ExecutionOutcome = RestartApplicationExecutionOutcomeUnknown
 		case ActionEventExecutionStarted:
 			record.ExecutionStartedAt = &at
 			// An in-flight or interrupted dispatch has no proven result. This
@@ -594,12 +600,18 @@ func loadActionProposal(
 			record.ExecutionOutcome = RestartApplicationExecutionSucceeded
 			record.ExecutionCompletedAt = &at
 			record.OutcomeRecordedAt = &at
+		case ActionEventExecutionPreconditionFailed:
+			record.FailureCategory = event.FailureCategory
+			record.ExecutionOutcome = RestartApplicationExecutionFailed
+			record.OutcomeRecordedAt = &at
 		case ActionEventExecutionFailed, ActionEventExecutionOutcomeUnknown:
 			record.FailureCategory = event.FailureCategory
 			record.OutcomeRecordedAt = &at
 			if event.Type == ActionEventExecutionFailed {
 				record.ExecutionOutcome = RestartApplicationExecutionFailed
-				record.ExecutionCompletedAt = &at
+				if record.ExecutionStartedAt != nil {
+					record.ExecutionCompletedAt = &at
+				}
 			}
 		}
 	}
@@ -618,7 +630,8 @@ func validStoredActionExecutionPolicy(
 		return definition.SupportsExecution
 	}
 	return !definition.SupportsExecution ||
-		(kind == ActionKindRestartApplication && definition.SupportsExecution)
+		((kind == ActionKindRestartApplication || kind == ActionKindRollbackDeployment) &&
+			definition.SupportsExecution)
 }
 
 func loadActionEvents(

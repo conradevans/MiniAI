@@ -11,15 +11,9 @@ import (
 // Keeping the lifecycle state executing preserves compatibility and denies any
 // second dispatch; the new event records why execution is no longer confirmed.
 func migrateMiniAIActionSchemaV4(tx *sql.Tx) error {
-	eventsDDL := strings.Replace(actionSchemaV3TableStatements[1],
-		"'execution_succeeded','execution_failed'", "'execution_succeeded','execution_failed','execution_outcome_unknown'", 1)
-	eventsDDL = strings.Replace(eventsDDL,
-		"OR (event_type = 'execution_failed'", `OR (event_type = 'execution_outcome_unknown'
-				AND from_state IS NOT NULL
-				AND from_state = 'executing' AND to_state = 'executing'
-				AND failure_category IS NOT NULL)
-			OR (event_type = 'execution_failed'`, 1)
+	eventsDDL := actionSchemaV4EventsDDL()
 	for _, statement := range []string{
+
 		`DROP INDEX action_events_action_ordinal_idx`,
 		`DROP INDEX action_events_action_type_idx`,
 		`ALTER TABLE action_events RENAME TO action_events_v3`,
@@ -34,4 +28,16 @@ func migrateMiniAIActionSchemaV4(tx *sql.Tx) error {
 		}
 	}
 	return nil
+}
+
+func actionSchemaV4EventsDDL() string {
+	eventsDDL := strings.Replace(actionSchemaV3TableStatements[1],
+		"'execution_succeeded','execution_failed'", "'execution_succeeded','execution_failed','execution_outcome_unknown'", 1)
+	eventsDDL = strings.Replace(eventsDDL,
+		"OR (event_type = 'execution_failed'", `OR (event_type = 'execution_outcome_unknown'
+				AND from_state IS NOT NULL
+				AND from_state = 'executing' AND to_state = 'executing'
+				AND failure_category IS NOT NULL)
+			OR (event_type = 'execution_failed'`, 1)
+	return eventsDDL
 }

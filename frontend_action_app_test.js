@@ -83,7 +83,50 @@ function record(state, category = '', overrides = {}) {
       cancelled: '2026-12-19T22:26:59.000Z' })[state],
     ...execution, failure_category: category, ...overrides };
 }
+function rollbackRecord(state, category = '', overrides = {}) {
+  const current = { identityVersion: 'deployment_identity_v1', fingerprint: 'sha256:' + '1'.repeat(64),
+    commitSha: 'a'.repeat(40), activatedAt: '2026-12-20T12:00:00.000Z' };
+  const previous = { identityVersion: 'deployment_identity_v1', fingerprint: 'sha256:' + '2'.repeat(64),
+    commitSha: 'b'.repeat(40), activatedAt: '2026-12-19T12:00:00.000Z' };
+  const execution = {
+    executing: { execution_outcome: 'outcome_unknown', execution_started_at: '2026-12-20T13:02:01.000Z',
+      outcome_recorded_at: category ? '2026-12-20T13:03:00.000Z' : undefined },
+    failed: { execution_outcome: 'failed', outcome_recorded_at: '2026-12-20T13:02:01.000Z',
+      ...(category === 'precondition_changed' ? {} : { execution_started_at: '2026-12-20T13:02:01.000Z', execution_completed_at: '2026-12-20T13:03:00.000Z' }) },
+    succeeded: { execution_outcome: 'succeeded', execution_started_at: '2026-12-20T13:02:01.000Z',
+      execution_completed_at: '2026-12-20T13:03:00.000Z', outcome_recorded_at: '2026-12-20T13:03:00.000Z' },
+  }[state] || {};
+  return { action_id: id, kind: 'rollback_deployment', origin: 'direct_user', safety_class: 'irreversible',
+    target: { type: 'application', id: 'miniai-restart-canary' }, arguments: { expectedCurrent: current, expectedPrevious: previous },
+    confirmation_required: true, warning_required: true, supports_execution: true, state,
+    created_at: '2026-12-20T13:00:00.000Z',
+    updated_at: ({ awaiting_confirmation: '2026-12-20T13:00:00.000Z', authorized: '2026-12-20T13:01:00.000Z',
+      executing: category ? '2026-12-20T13:03:00.000Z' : '2026-12-20T13:02:00.000Z',
+      failed: category === 'precondition_changed' ? '2026-12-20T13:02:01.000Z' : '2026-12-20T13:03:00.000Z',
+      succeeded: '2026-12-20T13:03:00.000Z', cancelled: '2026-12-20T13:01:00.000Z' })[state],
+    ...execution, failure_category: category, ...overrides };
+}
 function eventsFor(action) {
+  if (action.kind === 'rollback_deployment') {
+    const events = [
+      { event_id: eventID(0), event_type: 'proposal_created', from_state: null, to_state: 'awaiting_confirmation', ordinal: 0, timestamp: action.created_at },
+    ];
+    if (action.state === 'cancelled') {
+      events.push({ event_id: eventID(1), event_type: 'cancelled', from_state: 'awaiting_confirmation', to_state: 'cancelled', ordinal: 1, timestamp: action.updated_at });
+      return { action_id: id, events };
+    }
+    if (action.state !== 'awaiting_confirmation') events.push({ event_id: eventID(1), event_type: 'confirmation_granted', from_state: 'awaiting_confirmation', to_state: 'authorized', ordinal: 1, timestamp: '2026-12-20T13:01:00.000Z' });
+    if (['executing', 'failed', 'succeeded'].includes(action.state)) events.push({ event_id: eventID(2), event_type: 'execution_dispatch_reserved', from_state: 'authorized', to_state: 'executing', ordinal: 2, timestamp: '2026-12-20T13:02:00.000Z' });
+    if (action.state === 'failed' && action.failure_category === 'precondition_changed') {
+      events.push({ event_id: eventID(3), event_type: 'execution_precondition_failed', from_state: 'executing', to_state: 'failed', ordinal: 3, timestamp: action.outcome_recorded_at, failure_category: action.failure_category });
+      return { action_id: id, events };
+    }
+    if (['executing', 'failed', 'succeeded'].includes(action.state)) events.push({ event_id: eventID(3), event_type: 'execution_started', from_state: 'executing', to_state: 'executing', ordinal: 3, timestamp: action.execution_started_at });
+    if (action.state === 'failed') events.push({ event_id: eventID(4), event_type: 'execution_failed', from_state: 'executing', to_state: 'failed', ordinal: 4, timestamp: action.outcome_recorded_at, failure_category: action.failure_category });
+    else if (action.state === 'succeeded') events.push({ event_id: eventID(4), event_type: 'execution_succeeded', from_state: 'executing', to_state: 'succeeded', ordinal: 4, timestamp: action.outcome_recorded_at });
+    else if (action.state === 'executing' && action.failure_category) events.push({ event_id: eventID(4), event_type: 'execution_outcome_unknown', from_state: 'executing', to_state: 'executing', ordinal: 4, timestamp: action.outcome_recorded_at, failure_category: action.failure_category });
+    return { action_id: id, events };
+  }
   const events = [
     { event_id: eventID(0), event_type: 'proposal_created', from_state: null, to_state: 'awaiting_confirmation', ordinal: 0, timestamp: action.created_at },
   ];
@@ -108,19 +151,22 @@ function eventsFor(action) {
 }
 const flush = async () => { for (let i = 0; i < 12; i++) await new Promise((resolve) => setImmediate(resolve)); };
 
-async function loadPage(server, executeGate = null, executeResponse = null) {
+async function loadPage(server, executeGate = null, executeResponse = null, standaloneActionID = '') {
   const roots = new Map();
   const document = {
     getElementById(id) { if (!roots.has(id)) roots.set(id, new Element('div', true)); return roots.get(id); },
     createElement: (tag) => new Element(tag), querySelectorAll: () => [], addEventListener() {},
   };
   const requests = [];
+  const requestBodies = [];
   const fetch = async (path, options = {}) => {
     const method = options.method || 'GET';
     requests.push({ method, path });
+    requestBodies.push(options.body || '');
     let body;
     let status = 200;
-    if (path.includes('/confirm')) { server.action = record('authorized'); body = server.action; }
+    if (path.includes('/confirm')) { server.action = server.action.kind === 'rollback_deployment'
+      ? rollbackRecord('authorized') : record('authorized'); body = server.action; }
     else if (path.includes('/execute')) {
       if (executeGate) await executeGate;
       if (executeResponse) return executeResponse(server);
@@ -129,9 +175,12 @@ async function loadPage(server, executeGate = null, executeResponse = null) {
     }
     else if (path.startsWith('/api/admin/actions?')) body = { history_id: historyID, actions: [server.action] };
     else if (path.endsWith('/events')) body = server.events || eventsFor(server.action);
-    else if (path.endsWith('/observation')) body = server.observation || {
-      action_id: id, target: server.action.target, status: 'running', observed_at: '2026-12-19T22:30:00.000Z',
-    };
+    else if (path.endsWith('/observation')) body = server.observation || (server.action.kind === 'rollback_deployment' ? {
+      action_id: id, target: server.action.target,
+      deployment: { identityVersion: 'deployment_identity_v1', fingerprint: 'sha256:' + '3'.repeat(64),
+        commitSha: 'b'.repeat(40), activatedAt: '2026-12-20T13:03:00.000Z' },
+      observed_at: '2026-12-20T13:04:00.000Z',
+    } : { action_id: id, target: server.action.target, status: 'running', observed_at: '2026-12-19T22:30:00.000Z' });
     else if (path.startsWith('/api/admin/actions/')) body = server.action;
     else if (path.startsWith('/api/v1/chats?')) body = { chats: [{ id: 'chat', title: 'canary', updated_at: '2026-11-17' }] };
     else if (path === '/api/v1/chats/chat') body = { chat: { id: 'chat' }, messages: [{ role: 'assistant', content: 'Canary investigation', history_entry_id: historyID }] };
@@ -139,12 +188,14 @@ async function loadPage(server, executeGate = null, executeResponse = null) {
     else throw new Error('unexpected request: ' + method + ' ' + path);
     return { ok: status < 400, status, text: async () => JSON.stringify(body) };
   };
-  const window = { MiniAIActionControls: controls, addEventListener() {}, setTimeout() {} };
+  const storage = new Map(standaloneActionID ? [['miniai.rollback_action_id.v1', standaloneActionID]] : []);
+  const window = { MiniAIActionControls: controls, addEventListener() {}, setTimeout() {},
+    localStorage: { getItem: (key) => storage.get(key) || null, setItem: (key, value) => storage.set(key, value) } };
   vm.runInNewContext(fs.readFileSync(require.resolve('./frontend/app.js'), 'utf8'), {
     document, window, fetch, setInterval() {}, clearInterval() {}, requestAnimationFrame: (fn) => fn(),
   });
   await flush();
-  return { requests, conversation: roots.get('conversation'), button(label) {
+  return { requests, requestBodies, conversation: roots.get('conversation'), button(label) {
     return roots.get('conversation').querySelectorAll('button').find((button) => button.textContent === label);
   }, details() {
     return roots.get('conversation').querySelector('.action-card-details');
@@ -269,6 +320,49 @@ test('successful restored action stays compact and expands into GET-only durable
   assert.match(reloaded.conversation.textContent, /Restart succeeded/);
   assert.equal(reloaded.requests.filter((request) => request.path.endsWith('/events')).length, 1);
   assert.ok(reloaded.requests.every((request) => request.method === 'GET'));
+});
+
+test('rollback warning acknowledgement authorizes only, then separate Execute is one-shot', async () => {
+  const server = { action: rollbackRecord('awaiting_confirmation') };
+  const page = await loadPage(server, null, () => {
+    server.action = rollbackRecord('succeeded');
+    return { ok: true, status: 200, text: async () => JSON.stringify(server.action) };
+  }, id);
+  assert.match(page.conversation.textContent, /Irreversible rollback warning/);
+  assert.match(page.conversation.textContent, /exact previous deployment/);
+  assert.equal(page.button('Confirm rollback').disabled, true);
+  page.button('Acknowledge warning').click();
+  assert.equal(page.button('Confirm rollback').disabled, false);
+  page.button('Confirm rollback').click();
+  await flush();
+  assert.equal(page.requests.filter((request) => request.path.endsWith('/execute')).length, 0);
+  assert.ok(page.requestBodies.includes('{"confirm":true,"acknowledge_warning":true}'));
+  assert.match(page.conversation.textContent, /Rollback authorized/);
+  const execute = page.button('Execute rollback');
+  execute.click();
+  execute.click();
+  await flush();
+  assert.equal(page.requests.filter((request) => request.path.endsWith('/execute')).length, 1);
+  assert.match(page.conversation.textContent, /Rollback completed/);
+  assert.equal(page.button('Execute rollback'), undefined);
+  assert.equal(page.button('Retry'), undefined);
+});
+
+test('stale rollback reload is terminal, GET-only, and shows deployment truth separately', async () => {
+  const server = { action: rollbackRecord('failed', 'precondition_changed') };
+  const page = await loadPage(server, null, null, id);
+  assert.match(page.conversation.textContent, /Rollback failed/);
+  assert.match(page.conversation.textContent, /deployment changed/);
+  assert.equal(page.button('Execute rollback'), undefined);
+  page.openDetails();
+  await flush();
+  assert.match(page.conversation.textContent, /Intended current deployment/);
+  assert.match(page.conversation.textContent, /Intended rollback target/);
+  assert.match(page.conversation.textContent, /Rollback blocked — deployment changed/);
+  assert.match(page.conversation.textContent, new RegExp('b'.repeat(40)));
+  assert.match(page.conversation.textContent, /does not establish whether this rollback caused/);
+  assert.ok(page.requests.every((request) => request.method === 'GET'));
+  assert.equal(page.button('Retry'), undefined);
 });
 
 test('failed details show only closed category guidance and no terminal controls', async () => {

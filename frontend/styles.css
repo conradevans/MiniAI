@@ -273,6 +273,12 @@ details[open] > summary::before { transform: rotate(90deg); }
 .action-card-button:disabled { color: var(--muted-2); background: #151a20; cursor: wait; opacity: .72; }
 .action-card-primary { color: #11151a; background: #eef2f5; border-color: #eef2f5; }
 .action-card-primary:hover:not(:disabled) { color: #07090c; background: #fff; border-color: #fff; }
+.rollback-action-launch { margin-left: auto; border: 1px solid #4e4740; border-radius: 8px; padding: 8px 11px; color: #f0d3b5; background: #211a16; font-size: 10px; font-weight: 750; cursor: pointer; }
+.rollback-action-launch:hover { border-color: #7b6654; background: #2b211b; }
+.action-card-warning { display: grid; gap: 7px; margin-top: 10px; padding: 10px; border: 1px solid rgba(238,156,82,.38); border-radius: 8px; background: rgba(127,66,25,.13); color: #e9c39e; }
+.action-card-warning p { margin: 0; line-height: 1.45; }
+.action-warning-acknowledged { color: #d9b48e; font-size: 10px; }
+.standalone-rollback-action { width: min(850px, 100%); margin: 0 auto; }
 
 .composer-wrap { position: absolute; left: 0; right: 0; bottom: 0; padding: 22px max(28px, calc((100vw - var(--sidebar) - 850px)/2)) 18px; background: linear-gradient(transparent, var(--bg) 24%, var(--bg) 100%); z-index: 3; }
 .activity-line { width: min(850px, 100%); margin: 0 auto 7px; color: var(--muted); font-size: 11px; display: flex; align-items: center; gap: 8px; padding: 0 5px; }

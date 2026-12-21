@@ -1,6 +1,7 @@
 package actiondomain
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -92,7 +93,28 @@ func (RestartApplicationArguments) actionArgumentsKind() ActionKind {
 	return ActionKindRestartApplication
 }
 
-type RollbackDeploymentArguments struct{}
+const DeploymentIdentityVersion = "deployment_identity_v1"
+
+type DeploymentBinding struct {
+	IdentityVersion string    `json:"identityVersion"`
+	Fingerprint     string    `json:"fingerprint"`
+	CommitSHA       string    `json:"commitSha"`
+	ActivatedAt     time.Time `json:"activatedAt"`
+}
+
+type RollbackDeploymentArguments struct {
+	ExpectedCurrent  DeploymentBinding `json:"expectedCurrent"`
+	ExpectedPrevious DeploymentBinding `json:"expectedPrevious"`
+}
+
+func (arguments RollbackDeploymentArguments) MarshalJSON() ([]byte, error) {
+	if arguments == (RollbackDeploymentArguments{}) {
+		// Preserve the canonical bytes used by dormant pre-4D3 rollback records.
+		return []byte(`{}`), nil
+	}
+	type wire RollbackDeploymentArguments
+	return json.Marshal(wire(arguments))
+}
 
 func (RollbackDeploymentArguments) actionArgumentsKind() ActionKind {
 	return ActionKindRollbackDeployment
@@ -124,6 +146,7 @@ type actionExecutionFoundation uint8
 const (
 	actionExecutionFoundationNone actionExecutionFoundation = iota
 	actionExecutionFoundationRestartApplication
+	actionExecutionFoundationRollbackDeployment
 )
 
 type ProposalInput struct {
@@ -218,6 +241,8 @@ var (
 var (
 	actionIDPattern              = regexp.MustCompile(`^action_[0-9a-f]{32}$`)
 	appIDPattern                 = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	deploymentFingerprintPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	gitObjectIDPattern           = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 	githubRepositoryOwnerPattern = regexp.MustCompile(
 		`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`,
 	)
@@ -238,10 +263,11 @@ func LookupDefinition(kind ActionKind) (ActionDefinition, bool) {
 		}, true
 	case ActionKindRollbackDeployment:
 		return ActionDefinition{
-			Kind:              ActionKindRollbackDeployment,
-			SafetyClass:       ActionSafetyIrreversible,
-			TargetType:        ActionTargetApplication,
-			SupportsExecution: false,
+			Kind:                ActionKindRollbackDeployment,
+			SafetyClass:         ActionSafetyIrreversible,
+			TargetType:          ActionTargetApplication,
+			SupportsExecution:   true,
+			executionFoundation: actionExecutionFoundationRollbackDeployment,
 		}, true
 	case ActionKindDeployRepository:
 		return ActionDefinition{
@@ -444,9 +470,37 @@ func ValidateRestartExecutionFoundation(proposal Proposal) error {
 	return nil
 }
 
+func ValidateRollbackExecutionFoundation(proposal Proposal) error {
+	if _, err := EvaluateProposal(proposal); err != nil {
+		return err
+	}
+	definition, ok := LookupDefinition(proposal.kind)
+	if !ok || definition.executionFoundation != actionExecutionFoundationRollbackDeployment ||
+		!definition.SupportsExecution || proposal.kind != ActionKindRollbackDeployment ||
+		definition.TargetType != ActionTargetApplication ||
+		proposal.target.Type != ActionTargetApplication {
+
+		return ErrActionExecutionUnsupported
+	}
+	arguments, ok := proposal.arguments.(RollbackDeploymentArguments)
+	if !ok || !validRollbackDeploymentArguments(arguments, false) {
+		return ErrInvalidActionArguments
+	}
+	return nil
+}
+
+func ValidRollbackDeploymentArguments(arguments RollbackDeploymentArguments) bool {
+	return validRollbackDeploymentArguments(arguments, false)
+}
+
+func ValidDeploymentBinding(binding DeploymentBinding) bool {
+	return validDeploymentBinding(binding)
+}
+
 func supportsRestoredExecutionState(kind ActionKind) bool {
 	definition, ok := LookupDefinition(kind)
-	return ok && definition.executionFoundation == actionExecutionFoundationRestartApplication
+	return ok && (definition.executionFoundation == actionExecutionFoundationRestartApplication ||
+		definition.executionFoundation == actionExecutionFoundationRollbackDeployment)
 }
 
 func ValidActionID(id ActionID) bool {
@@ -578,7 +632,8 @@ func validateArguments(kind ActionKind, arguments ActionArguments) error {
 			return fmt.Errorf("%w: restart_application", ErrInvalidActionArguments)
 		}
 	case ActionKindRollbackDeployment:
-		if _, ok := arguments.(RollbackDeploymentArguments); !ok {
+		value, ok := arguments.(RollbackDeploymentArguments)
+		if !ok || !validRollbackDeploymentArguments(value, true) {
 			return fmt.Errorf("%w: rollback_deployment", ErrInvalidActionArguments)
 		}
 	case ActionKindDeployRepository:
@@ -606,6 +661,32 @@ func validateArguments(kind ActionKind, arguments ActionArguments) error {
 		return fmt.Errorf("%w: %q", ErrUnknownActionKind, kind)
 	}
 	return nil
+}
+
+func validRollbackDeploymentArguments(arguments RollbackDeploymentArguments, allowLegacy bool) bool {
+	if arguments == (RollbackDeploymentArguments{}) {
+		return allowLegacy
+	}
+	if arguments.ExpectedCurrent == (DeploymentBinding{}) ||
+		arguments.ExpectedPrevious == (DeploymentBinding{}) ||
+		arguments.ExpectedCurrent.Fingerprint == arguments.ExpectedPrevious.Fingerprint {
+
+		return false
+	}
+	return validDeploymentBinding(arguments.ExpectedCurrent) &&
+		validDeploymentBinding(arguments.ExpectedPrevious)
+}
+
+func validDeploymentBinding(binding DeploymentBinding) bool {
+	if binding.IdentityVersion != DeploymentIdentityVersion || binding.ActivatedAt.IsZero() ||
+		binding.ActivatedAt.Location() != time.UTC ||
+		!deploymentFingerprintPattern.MatchString(binding.Fingerprint) ||
+		!gitObjectIDPattern.MatchString(binding.CommitSHA) ||
+		binding.CommitSHA != strings.ToLower(binding.CommitSHA) {
+
+		return false
+	}
+	return true
 }
 
 func validGitHubRepositoryIdentity(identity string) bool {
